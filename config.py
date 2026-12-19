@@ -1,8 +1,18 @@
+from __future__ import annotations
+
 import os
-import dotenv
+from dataclasses import asdict, dataclass
+from typing import Any
+
+try:
+    import dotenv
+
+    dotenv.load_dotenv()
+except ImportError:
+    dotenv = None
 
 cwd = os.getcwd()
-dotenv.load_dotenv()
+
 
 class Config:
     SECRET_KEY = os.getenv("SECRET_KEY")
@@ -14,18 +24,88 @@ class Config:
     MAIL_USERNAME = os.getenv("MAIL_USERNAME")
     MAIL_PASSWORD = os.getenv("MAIL_PASSWORD")
 
+
 class DevelopmentConfig(Config):
     DEBUG = True
     FLASK_ENV = "development"
     ENV = "development"
+
 
 class ProductionConfig(Config):
     DEBUG = False
     FLASK_ENV = "production"
     ENV = "production"
 
+
 class TestConfig(Config):
     FLASK_SQLALCHEMY_URI = "sqlite://"
     DEBUG = False
     FLASK_ENV = "testing"
     ENV = "testing"
+
+
+@dataclass
+class SimConfig:
+    seed: int = 42
+    default_ttl: int = 25
+    max_queue_depth: int = 40
+    drop_policy: str = "priority_oldest"  # "priority_oldest" | "drop_newest" | "sos_only"
+    bandwidth_scaling: float = 1.0
+    global_loss_multiplier: float = 1.0
+    auto_quarantine: bool = True
+    trust_quarantine_threshold: float = 0.35
+    trust_decay_tamper: float = 0.35
+    trust_decay_replay: float = 0.25
+    trust_decay_drop: float = 0.12
+    trust_recovery_rate: float = 0.02
+    shard_reuse_penalty: float = 8.0
+    default_k: int = 3
+    default_n: int = 5
+    allow_split_mode: bool = True
+    emergency_compact_mode: bool = False
+    custody_retry_sos: bool = True
+    max_sos_retries: int = 2
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+DEFAULT_NODES: list[dict[str, Any]] = [
+    {"id": "R_A", "label": "Reality-A", "role": "endpoint", "x": 8, "y": 50},
+    {"id": "R_B", "label": "Sanctuary-B", "role": "endpoint", "x": 24, "y": 14},
+    {"id": "R_C", "label": "Outpost-C", "role": "endpoint", "x": 76, "y": 86},
+    {"id": "R_CORE", "label": "Wakanda-Core", "role": "endpoint", "x": 92, "y": 50},
+    {"id": "N1", "label": "N1", "role": "relay", "x": 48, "y": 12},
+    {"id": "N2", "label": "N2", "role": "relay", "x": 48, "y": 31},
+    {"id": "N3", "label": "N3", "role": "relay", "x": 48, "y": 50},
+    {"id": "N4", "label": "N4", "role": "relay", "x": 48, "y": 69},
+    {"id": "N5", "label": "N5", "role": "relay", "x": 48, "y": 88},
+]
+
+
+DEFAULT_LINKS: list[dict[str, Any]] = [
+    # Fast center lane
+    {"id": "R_A-N3", "u": "R_A", "v": "N3", "latency_ticks": 1, "bandwidth_per_tick": 3, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    {"id": "N3-R_CORE", "u": "N3", "v": "R_CORE", "latency_ticks": 1, "bandwidth_per_tick": 3, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    # Mid lanes
+    {"id": "R_A-N2", "u": "R_A", "v": "N2", "latency_ticks": 2, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    {"id": "N2-R_CORE", "u": "N2", "v": "R_CORE", "latency_ticks": 1, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    {"id": "R_A-N4", "u": "R_A", "v": "N4", "latency_ticks": 2, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    {"id": "N4-R_CORE", "u": "N4", "v": "R_CORE", "latency_ticks": 1, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    # Outer lanes
+    {"id": "R_A-N1", "u": "R_A", "v": "N1", "latency_ticks": 2, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    {"id": "N1-R_CORE", "u": "N1", "v": "R_CORE", "latency_ticks": 2, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    {"id": "R_A-N5", "u": "R_A", "v": "N5", "latency_ticks": 2, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    {"id": "N5-R_CORE", "u": "N5", "v": "R_CORE", "latency_ticks": 2, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    # Cross-links
+    {"id": "N1-N2", "u": "N1", "v": "N2", "latency_ticks": 1, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    {"id": "N2-N3", "u": "N2", "v": "N3", "latency_ticks": 1, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    {"id": "N3-N4", "u": "N3", "v": "N4", "latency_ticks": 1, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    {"id": "N4-N5", "u": "N4", "v": "N5", "latency_ticks": 1, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    # Outpost links
+    {"id": "R_B-N1", "u": "R_B", "v": "N1", "latency_ticks": 1, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    {"id": "R_B-N2", "u": "R_B", "v": "N2", "latency_ticks": 2, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    {"id": "R_C-N4", "u": "R_C", "v": "N4", "latency_ticks": 2, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    {"id": "R_C-N5", "u": "R_C", "v": "N5", "latency_ticks": 1, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+    {"id": "R_C-R_CORE", "u": "R_C", "v": "R_CORE", "latency_ticks": 2, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
+]
