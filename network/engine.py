@@ -469,7 +469,22 @@ class MeshEngine:
                     buf = self._reassembly[pkt.dst]
                     ready = buf.add_shard(pkt, self.tick)
                     if ready is not None:
-                        data = self.shard_codec.reconstruct(ready["shards"], ready["threshold"])
+                        try:
+                            data = self.shard_codec.reconstruct(ready["shards"], ready["threshold"])
+                        except ValueError as exc:
+                            pkt.status = PacketStatus.TAMPERED.value
+                            pkt.drop_reason = "shard_integrity_failed"
+                            self._emit(
+                                "TAMPER_DETECTED",
+                                from_node,
+                                {
+                                    "packet_id": packet_id,
+                                    "group_id": pkt.group_id,
+                                    "reason": str(exc),
+                                },
+                            )
+                            changed_packet_ids.add(packet_id)
+                            continue
                         buf.mark_reconstructed(pkt.group_id)
                         text = data.decode("utf-8", errors="replace")
                         rec = {

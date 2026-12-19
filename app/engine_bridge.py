@@ -10,9 +10,16 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from config import DEFAULT_LINKS, DEFAULT_NODES
+from analytics import (
+    AdaptiveTrustDetector,
+    AnalyticsTracker,
+    SyntheticTrafficGenerator,
+    register_all_scenarios,
+)
+from config import DEFAULT_LINKS, DEFAULT_NODES, SimConfig
 from models import NodeStatus, PacketStatus, Priority
 from network.engine import MeshEngine
+from security import HmacSecurityAdapter, ShamirGF256Codec
 
 from .exts import db
 from .models import EventLogRow, MetricsHistory, NodeMetric, PacketLog, SimRun
@@ -97,7 +104,19 @@ class MobiusBridge:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
-        self.engine = MeshEngine()
+        cfg = SimConfig()
+        self._crypto = HmacSecurityAdapter(seed=cfg.seed)
+        self._shard_codec = ShamirGF256Codec(seed=cfg.seed)
+        self._detector = AdaptiveTrustDetector(cfg)
+        self.engine = MeshEngine(
+            config=cfg,
+            crypto=self._crypto,
+            shard_codec=self._shard_codec,
+            detector=self._detector,
+        )
+        self._traffic = SyntheticTrafficGenerator(seed=cfg.seed)
+        self._traffic_enabled: bool = False
+        self._analytics = AnalyticsTracker()
         self.run_id: int = 1
         self.version: int = 1
         self._last_persisted_evt_idx: int = 0
@@ -130,6 +149,8 @@ class MobiusBridge:
             return False
 
     def _register_extra_scenarios(self) -> None:
+        register_all_scenarios(self.engine)
+
         def chaos_storm(eng: MeshEngine) -> None:
             self.update_chaos(
                 chaos_enabled=True,
@@ -639,19 +660,34 @@ class MobiusBridge:
     # ------------------------------------------------------------------
     # Public Engine Operations
     # ------------------------------------------------------------------
+    def _node_diagnostics_locked(self) -> dict[str, dict[str, Any]]:
+        return self._detector.get_all_diagnostics(list(self.engine.topology.nodes.keys()))
+
     def _augmented_metrics_locked(self) -> dict[str, Any]:
         metrics = self.engine.get_metrics()
         if not self._has_native_baseline():
             metrics["baseline_comparison"] = self._compute_baseline_comparison_locked()
+        analytics = self._analytics.compute(
+            packets=self.engine.packets,
+            recovery_durations=self.engine._recovery_durations,
+            group_exposure=self.engine._serialize_group_exposure(),
+            baseline_comparison=metrics.get("baseline_comparison"),
+        )
+        metrics["p50_latency"] = analytics["p50_latency"]
+        metrics["p95_latency"] = analytics["p95_latency"]
+        metrics["jitter"] = analytics["jitter"]
+        metrics["confidentiality_exposure_ratio"] = analytics["confidentiality_exposure_ratio"]
+        metrics["tamper_block_rate"] = analytics["tamper_block_rate"]
+        metrics["advantage"] = analytics["advantage"]
         return metrics
 
     def _build_snapshot_locked(self, src: str = "R_A", dst: str = "R_CORE") -> dict[str, Any]:
         snap = self.engine.snapshot()
         snap["run_id"] = self.run_id
         snap["config"] = self._effective_config_locked()
-        metrics = snap["metrics"]
-        if not self._has_native_baseline():
-            metrics["baseline_comparison"] = self._compute_baseline_comparison_locked()
+        snap["metrics"] = self._augmented_metrics_locked()
+        snap["node_diagnostics"] = self._node_diagnostics_locked()
+        snap["traffic_enabled"] = self._traffic_enabled
         snap["topology_health"] = self._topology_health_locked(src, dst)
         snap["last_event_id"] = self.engine.events[-1].id if self.engine.events else None
         return snap
@@ -668,6 +704,28 @@ class MobiusBridge:
             node_metrics: list[dict[str, Any]] = []
 
             for _ in range(n_ticks):
+                if self._traffic_enabled:
+                    for item in self._traffic.next_batch(self.engine.tick):
+                        created = self.engine.send_message(
+                            src=item["src"],
+                            dst=item["dst"],
+                            priority=item["priority"],
+                            payload=item["payload"],
+                            split_mode=bool(item.get("split_mode", False)),
+                            k=item.get("k"),
+                            n=item.get("n"),
+                        )
+                        if created:
+                            self._record_naive_message_locked(
+                                msg_id=created[0]["msg_id"],
+                                src=item["src"],
+                                dst=item["dst"],
+                                priority=item["priority"],
+                                packet_ids=[p["packet_id"] for p in created],
+                                group_id=created[0].get("group_id"),
+                            )
+                            for p in created:
+                                packet_updates_map[p["packet_id"]] = p
                 self._run_wrapper_chaos_locked()
                 delta = self.engine.step(1)
                 self._update_naive_records_locked()
@@ -688,6 +746,8 @@ class MobiusBridge:
                 "packet_updates": packet_updates,
                 "node_metrics": node_metrics,
                 "metrics": metrics,
+                "node_diagnostics": self._node_diagnostics_locked(),
+                "traffic_enabled": self._traffic_enabled,
                 "nodes": [n.to_dict() for n in self.engine.topology.nodes.values()],
                 "links": [lk.to_dict() for lk in self.engine.topology.links.values()],
                 "eavesdrop_captures": list(self.engine._eavesdrop_captures),
@@ -700,12 +760,22 @@ class MobiusBridge:
 
     def reset(self, scenario: str = "baseline", seed: int | None = None) -> dict[str, Any]:
         with self._lock:
-            self.engine.reset(scenario=scenario, seed=seed)
-            self._chaos = ChaosState()
             eff_seed = int(seed) if seed is not None else int(self.engine.config.seed)
+            self._crypto.reset(seed=eff_seed)
+            self._shard_codec = ShamirGF256Codec(seed=eff_seed)
+            self.engine.shard_codec = self._shard_codec
+            self.engine.reset(scenario="baseline", seed=eff_seed)
+            self._detector._config = self.engine.config
+            self._detector.reset()
+            self._traffic.reset(seed=eff_seed)
+            self._traffic_enabled = False
+            self._analytics.reset()
+            self._chaos = ChaosState()
             self._chaos_rng = random.Random(eff_seed + 777)
             self._naive_records.clear()
             self._mobius_messages.clear()
+            if scenario != "baseline":
+                self.engine.apply_scenario(scenario)
             self.init_run_record()
             self._notify()
             return self._build_snapshot_locked()
@@ -918,6 +988,38 @@ class MobiusBridge:
             self._notify()
             return {"config": self._effective_config_locked()}
 
+    def toggle_traffic(
+        self,
+        enabled: bool | None = None,
+        rate_per_tick: int | None = None,
+        sos_split_ratio: float | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if enabled is None:
+                self._traffic_enabled = not self._traffic_enabled
+            else:
+                self._traffic_enabled = bool(enabled)
+            if rate_per_tick is not None:
+                self._traffic.rate_per_tick = max(0, min(int(rate_per_tick), 10))
+            if sos_split_ratio is not None:
+                self._traffic.sos_split_ratio = max(0.0, min(1.0, float(sos_split_ratio)))
+            self.engine._emit(
+                "CONFIG_UPDATED",
+                "traffic",
+                {
+                    "traffic_enabled": self._traffic_enabled,
+                    "rate_per_tick": self._traffic.rate_per_tick,
+                    "sos_split_ratio": self._traffic.sos_split_ratio,
+                },
+            )
+            self._commit_events_and_packets_locked()
+            self._notify()
+            return {
+                "traffic_enabled": self._traffic_enabled,
+                "rate_per_tick": self._traffic.rate_per_tick,
+                "sos_split_ratio": self._traffic.sos_split_ratio,
+            }
+
     def apply_scenario(self, name: str) -> dict[str, Any]:
         with self._lock:
             if name == "baseline":
@@ -925,8 +1027,9 @@ class MobiusBridge:
             snap = self.engine.apply_scenario(name)
             snap["run_id"] = self.run_id
             snap["config"] = self._effective_config_locked()
-            if not self._has_native_baseline():
-                snap["metrics"]["baseline_comparison"] = self._compute_baseline_comparison_locked()
+            snap["metrics"] = self._augmented_metrics_locked()
+            snap["node_diagnostics"] = self._node_diagnostics_locked()
+            snap["traffic_enabled"] = self._traffic_enabled
             snap["topology_health"] = self._topology_health_locked()
             snap["last_event_id"] = self.engine.events[-1].id if self.engine.events else None
             self._commit_events_and_packets_locked(snap.get("recent_packets"))
@@ -972,7 +1075,9 @@ class MobiusBridge:
 
     def get_audit(self, group_id: str | None = None) -> dict[str, Any]:
         with self._lock:
-            return self.engine.get_audit(group_id=group_id)
+            audit = self.engine.get_audit(group_id=group_id)
+            audit["codec_mode"] = getattr(self.engine.shard_codec, "codec_mode", "real")
+            return audit
 
     def get_state_version(self) -> tuple[int, int]:
         with self._lock:
