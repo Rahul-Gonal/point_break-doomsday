@@ -6,22 +6,6 @@ Möbius models interdimensional relay networks under hostile conditions: severed
 
 ---
 
-## Screenshots
-
-> Drop your captured screenshots into `docs/screenshots/` using the filenames below.
-
-| Main Command Dashboard (`/`) | Doom Protocol Replay (`/doom`) |
-| :---: | :---: |
-| ![Main Dashboard](docs/screenshots/dashboard_main.png) | ![Doom Protocol Replay](docs/screenshots/doom_replay.png) |
-| *30-node organic mesh, live Bézier packet orbs, Min-Cut & Naive Dijkstra delta, SSE log stream* | *Isolated 5-universe relay blackout replay comparing unadapted static routing vs. adapted Möbius* |
-
-| Vault & Eavesdropper Inspector | Chaos Engine & Sparklines |
-| :---: | :---: |
-| ![Vault and Hex Inspector](docs/screenshots/vault_hex.png) | ![Chaos and Benchmark](docs/screenshots/chaos_bench.png) |
-| *Reconstructed `k`-of-`n` Shamir payloads and unreadable `< k` wiretapped hex captures* | *Live stochastic relay drops/flaps with rolling PDR and security sparklines* |
-
----
-
 ## What Problems It Solves
 
 Standard routing protocols assume links stay up, relays are honest, and a single encrypted tunnel is enough. In degraded or adversarial networks, those assumptions break down fast:
