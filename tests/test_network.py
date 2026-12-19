@@ -218,6 +218,18 @@ class TestMobiusNetwork(unittest.TestCase):
         t2.join()
         self.assertEqual(errors, [])
 
+    def test_09_thirty_node_topology_and_loss_aware_routing(self) -> None:
+        engine = MeshEngine()
+        self.assertGreaterEqual(len(engine.topology.nodes), 30)
+
+        # Raise loss on fast center link R_A-N3 so router avoids it in favor of clean N2/N4
+        engine.toggle_link("R_A-N3", loss_prob=0.8)
+        path = engine.router.compute_path(engine.topology, engine.config, "R_A", "R_CORE")
+        self.assertIsNotNone(path)
+        assert path is not None
+        self.assertNotEqual(path, ["R_A", "N3", "R_CORE"])
+        self.assertIn(path[1], {"N2", "N4"})
+
 
 if __name__ == "__main__":
     unittest.main()
