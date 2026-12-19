@@ -28,6 +28,7 @@ def _enable_sqlite_wal(app: Flask) -> None:
             cursor.execute("PRAGMA journal_mode=WAL;")
             cursor.execute("PRAGMA synchronous=NORMAL;")
             cursor.execute("PRAGMA foreign_keys=ON;")
+            cursor.execute("PRAGMA busy_timeout=5000;")
             cursor.close()
 
 
@@ -44,6 +45,15 @@ def create_app(config=DevelopmentConfig) -> Flask:
     app = Flask(__name__)
     app.config.from_object(config)
 
+    uri = str(app.config.get("SQLALCHEMY_DATABASE_URI", ""))
+    if uri.startswith("sqlite"):
+        opts = dict(app.config.get("SQLALCHEMY_ENGINE_OPTIONS") or {})
+        conn_args = dict(opts.get("connect_args") or {})
+        conn_args.setdefault("check_same_thread", False)
+        conn_args.setdefault("timeout", 5)
+        opts["connect_args"] = conn_args
+        app.config["SQLALCHEMY_ENGINE_OPTIONS"] = opts
+
     register_blueprints(app)
     register_extensions(app)
     _enable_sqlite_wal(app)
@@ -53,5 +63,6 @@ def create_app(config=DevelopmentConfig) -> Flask:
         bridge = MobiusBridge()
         bridge.init_run_record()
         app.extensions["mobius_bridge"] = bridge
+        db.session.remove()
 
     return app

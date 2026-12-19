@@ -6,6 +6,7 @@ from typing import Any
 from flask import Blueprint, Response, current_app, jsonify, render_template, request, stream_with_context
 
 from .engine_bridge import MobiusBridge
+from .exts import db
 from .models import MetricsHistory
 
 index = Blueprint("index", __name__)
@@ -156,6 +157,24 @@ def api_scenario_apply():
         return jsonify({"error": str(exc)}), 400
 
 
+@index.route("/api/traffic/toggle", methods=["POST"])
+def api_traffic_toggle():
+    body = _json_body()
+    try:
+        enabled = bool(body["enabled"]) if "enabled" in body and body["enabled"] is not None else None
+        rate = int(body["rate_per_tick"]) if body.get("rate_per_tick") not in (None, "") else None
+        ratio = float(body["sos_split_ratio"]) if body.get("sos_split_ratio") not in (None, "") else None
+        return jsonify(
+            _bridge().toggle_traffic(
+                enabled=enabled,
+                rate_per_tick=rate,
+                sos_split_ratio=ratio,
+            )
+        )
+    except (ValueError, TypeError, KeyError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
 @index.route("/api/events", methods=["GET"])
 def api_events():
     after_id = request.args.get("after_id") or None
@@ -181,41 +200,46 @@ def api_stream():
         known_run_id, known_version = bridge.get_state_version()
         idle_cycles = 0
 
-        # Send initial backlog cursor batch
-        init_events = bridge.get_events_since(after_id=last_evt_id, limit=120)
-        if init_events:
-            last_evt_id = init_events[-1]["id"]
-            payload = json.dumps({"run_id": known_run_id, "events": init_events})
-            yield f"id: {last_evt_id}\nevent: events\ndata: {payload}\n\n"
+        try:
+            # Send initial backlog cursor batch
+            init_events = bridge.get_events_since(after_id=last_evt_id, limit=120)
+            if init_events:
+                last_evt_id = init_events[-1]["id"]
+                payload = json.dumps({"run_id": known_run_id, "events": init_events})
+                yield f"id: {last_evt_id}\nevent: events\ndata: {payload}\n\n"
 
-        while True:
-            new_version = bridge.wait_for_version(known_version, timeout=0.6)
-            cur_run_id, cur_version = bridge.get_state_version()
+            while True:
+                new_version = bridge.wait_for_version(known_version, timeout=0.6)
+                cur_run_id, cur_version = bridge.get_state_version()
 
-            if cur_run_id != known_run_id:
-                known_run_id = cur_run_id
-                known_version = cur_version
-                last_evt_id = None
-                reset_payload = json.dumps({"run_id": cur_run_id})
-                yield f"event: reset\ndata: {reset_payload}\n\n"
-                idle_cycles = 0
-                continue
-
-            if new_version != known_version:
-                known_version = cur_version
-                events = bridge.get_events_since(after_id=last_evt_id, limit=200)
-                if events:
-                    last_evt_id = events[-1]["id"]
-                    payload = json.dumps({"run_id": cur_run_id, "events": events})
-                    yield f"id: {last_evt_id}\nevent: events\ndata: {payload}\n\n"
-                else:
-                    yield f"event: sync\ndata: {json.dumps({'run_id': cur_run_id, 'version': cur_version})}\n\n"
-                idle_cycles = 0
-            else:
-                idle_cycles += 1
-                if idle_cycles >= 15:
-                    yield ": keepalive\n\n"
+                if cur_run_id != known_run_id:
+                    known_run_id = cur_run_id
+                    known_version = cur_version
+                    last_evt_id = None
+                    reset_payload = json.dumps({"run_id": cur_run_id})
+                    yield f"event: reset\ndata: {reset_payload}\n\n"
                     idle_cycles = 0
+                    continue
+
+                if new_version != known_version:
+                    known_version = cur_version
+                    events = bridge.get_events_since(after_id=last_evt_id, limit=200)
+                    if events:
+                        last_evt_id = events[-1]["id"]
+                        payload = json.dumps({"run_id": cur_run_id, "events": events})
+                        yield f"id: {last_evt_id}\nevent: events\ndata: {payload}\n\n"
+                    else:
+                        yield f"event: sync\ndata: {json.dumps({'run_id': cur_run_id, 'version': cur_version})}\n\n"
+                    idle_cycles = 0
+                else:
+                    idle_cycles += 1
+                    if idle_cycles >= 15:
+                        yield ": keepalive\n\n"
+                        idle_cycles = 0
+        except (GeneratorExit, BrokenPipeError, ConnectionResetError):
+            return
+        finally:
+            db.session.remove()
 
     return Response(
         stream_with_context(generate()),
