@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MÖBIUS // Doom Protocol — 5-Universe Relay Blackout</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles/doom.css') }}">
+</head>
+<body>
+  <div class="doom-shell">
+    <!-- Top Bar -->
+    <header class="doom-topbar">
+      <div class="doom-brand">
+        <span class="doom-dot"></span>
+        <span class="doom-title">MOBIUS // DOOM PROTOCOL</span>
+        <span class="doom-tag mono">5-UNIVERSE RELAY BLACKOUT</span>
+        <span class="doom-pill mono" id="doomCodecBadge">CODEC: REAL</span>
+      </div>
+
+      <div class="doom-acts" role="tablist" aria-label="Select Doom Protocol act">
+        <button class="act-pill active mono" data-act="backbone_blackout" type="button">Act 1: Backbone U2+U4</button>
+        <button class="act-pill mono" data-act="reality_isolation" type="button">Act 2: Isolate U1 (U2+U3)</button>
+      </div>
+
+      <div class="doom-nav">
+        <a class="dbtn dbtn-ghost mono" href="/">← Back to Command (/)</a>
+      </div>
+    </header>
+
+    <!-- Input & Playback Strip -->
+    <section class="doom-controls" aria-label="Replay controls">
+      <div class="ctrl-group">
+        <label class="ctrl-label mono" for="inpDoomPayload">SOS PAYLOAD</label>
+        <input id="inpDoomPayload" class="dinput mono" type="text" maxlength="160" value="SOS:EVAC-EARTH-616:GRID-4B">
+      </div>
+
+      <label class="ctrl-check mono" id="tamperToggleWrap" title="Flip 1 byte on Shard #4 in transit on U3→U5 without re-signing">
+        <input id="chkDoomTamper" type="checkbox" checked>
+        <span>Tamper 1 Byte (U3→U5)</span>
+      </label>
+
+      <button class="dbtn dbtn-primary mono" id="btnDoomRun" type="button">Run Replay</button>
+
+      <div class="ctrl-divider"></div>
+
+      <div class="ctrl-playback">
+        <button class="dbtn dbtn-cyan mono" id="btnDoomPlay" type="button">▶ Play</button>
+        <button class="dbtn mono" id="btnDoomPrev" type="button">◀ Prev</button>
+        <button class="dbtn mono" id="btnDoomNext" type="button">Next ▶</button>
+        <select class="dselect mono" id="selDoomSpeed" title="Playback speed">
+          <option value="2200">0.5×</option>
+          <option value="1250" selected>1×</option>
+          <option value="650">2×</option>
+        </select>
+      </div>
+
+      <div class="ctrl-scrubber">
+        <input id="rngDoomStep" type="range" min="0" max="0" value="0" aria-label="Step scrubber">
+        <span class="scrub-label mono" id="lblDoomScrub">Step 0 / 0 — BASELINE</span>
+      </div>
+    </section>
+
+    <!-- Explicit Step Timeline Rail -->
+    <nav class="step-rail mono" id="stepRail" aria-label="Step timeline"></nav>
+
+    <!-- Center Split Canvas Stage -->
+    <main class="doom-stage">
+      <!-- Left Mini-Canvas: Original / Unadapted -->
+      <section class="canvas-card orig-card">
+        <div class="card-head">
+          <span class="card-title mono">ORIGINAL / UNADAPTED (5 UNIVERSES)</span>
+          <span class="status-chip chip-err mono" id="origStatusChip">STATIC U1→U2→U5</span>
+        </div>
+        <div class="canvas-box mini-box" id="origCanvasWrap">
+          <canvas id="origCanvas"></canvas>
+        </div>
+        <div class="mini-note mono" id="origNote">Stale static route U1→U2→U5 · no reroute · no DTN hold</div>
+      </section>
+
+      <!-- Main Canvas 2D: Adapted Mobius -->
+      <section class="canvas-card main-card">
+        <div class="card-head">
+          <span class="card-title mono">ADAPTED MOBIUS — ZERO-TRUST DTN (5 UNIVERSES)</span>
+          <div class="head-badges mono">
+            <span class="status-chip chip-gold" id="mainTickChip">T+000</span>
+            <span class="status-chip chip-cyan" id="mainPathsChip">PATHS: 2</span>
+            <span class="status-chip chip-warn hidden" id="mainSepChip">DEGRADED_SEPARATION</span>
+          </div>
+        </div>
+        <div class="canvas-box main-box" id="mainCanvasWrap">
+          <canvas id="mainCanvas"></canvas>
+        </div>
+        <div class="canvas-legend mono">
+          <span><i class="dot d-gold"></i>Primary / Live</span>
+          <span><i class="dot d-cyan"></i>Verified SOS / Shard</span>
+          <span><i class="dot d-amber"></i>DTN Hold Queue</span>
+          <span><i class="dot d-red"></i>OFFLINE / Tamper Flip</span>
+          <span><i class="dot d-green"></i>Restored Online</span>
+        </div>
+      </section>
+    </main>
+
+    <!-- Active Step Detail Inspector + 4-Column Lifecycle Strip -->
+    <section class="doom-lower">
+      <!-- Active Step Detail Panel -->
+      <div class="inspector-card">
+        <div class="card-head">
+          <span class="card-title mono" id="stepStageTitle">00 · BASELINE</span>
+          <span class="status-chip chip-info mono" id="stepStageCode">STAGE: BASELINE</span>
+        </div>
+        <p class="step-narration" id="stepNarration">Click Run Replay or Next to inspect the 5-universe blackout step by step.</p>
+        <div class="detail-table mono" id="stepDetailRows"></div>
+      </div>
+
+      <!-- 4-Column Lifecycle Strip -->
+      <div class="lifecycle-grid">
+        <div class="life-col" id="lifePack">
+          <div class="life-head mono"><span>1. PACK</span><span id="lifePackMeta">REAL</span></div>
+          <div class="life-body mono" id="lifePackBody"></div>
+        </div>
+        <div class="life-col" id="lifeTransfer">
+          <div class="life-head mono"><span>2. TRANSFER</span><span id="lifeTransferMeta">—</span></div>
+          <div class="life-body mono" id="lifeTransferBody"></div>
+        </div>
+        <div class="life-col" id="lifeRelay">
+          <div class="life-head mono"><span>3. RELAY</span><span id="lifeRelayMeta">—</span></div>
+          <div class="life-body mono" id="lifeRelayBody"></div>
+        </div>
+        <div class="life-col" id="lifeReceive">
+          <div class="life-head mono"><span>4. RECEIVE</span><span id="lifeReceiveMeta">—</span></div>
+          <div class="life-body mono" id="lifeReceiveBody"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Footer Comparison Strip -->
+    <footer class="doom-footer mono" id="doomFooter"></footer>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/doom.js') }}"></script>
+</body>
+</html>

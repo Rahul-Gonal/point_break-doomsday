@@ -41,6 +41,10 @@
           <option value="crisis_twist">Doom Protocol Twist</option>
         </select>
         <button class="btn btn-ghost" id="btnReset" type="button">Reset</button>
+        <label class="node-count-control mono" title="Mesh node count (9–40, core 9 always active)">
+          <span>Nodes: <strong id="valNodeCount">30</strong></span>
+          <input id="rngNodeCount" type="range" min="9" max="40" value="30">
+        </label>
         <input type="file" id="csvFileInput" accept=".csv" class="hidden">
         <select class="control-select mono" id="csvModeSelect" title="CSV simulation mode">
           <option value="replay" selected>Replay 5m</option>
@@ -56,6 +60,7 @@
       </div>
 
       <div class="topbar-mode">
+        <a class="btn btn-danger" href="/doom">Doom Protocol</a>
         <button class="mode-toggle" id="btnCrisisToggle" type="button" data-mode="baseline">
           <span class="mode-toggle-dot"></span>
           <span id="crisisToggleLabel">DOOM PROTOCOL: OFF</span>
@@ -185,6 +190,7 @@
             <button class="chip" data-click-mode="kill" type="button">Kill/Up</button>
             <button class="chip" data-click-mode="compromise" type="button">Rogue</button>
             <button class="chip" data-click-mode="tamper" type="button">1-Shot Flip</button>
+            <button class="chip chip-shuffle" id="btnShuffleLayout" type="button" title="Shuffle organic node layout">↻ Shuffle</button>
           </div>
           <div class="branch-legend mono">
             <span><i class="lg-dot lg-gold"></i>Primary</span>
