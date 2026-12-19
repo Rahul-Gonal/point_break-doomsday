@@ -38,8 +38,14 @@
     nodePixels: new Map(),
     linkCurves: new Map(),
     pulsePhase: 0,
+    bootTime: performance.now(),
     toastTimer: null,
   };
+
+  const REDUCED_MOTION =
+    typeof window !== "undefined" &&
+    window.matchMedia &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   const MAX_LOG_ROWS = 400;
   const EVENT_CAT = {
@@ -320,6 +326,19 @@
       badge.textContent = `CSV: ${phase} ${st.executed_rows || 0}/${st.total_rows || 0}`;
       badge.classList.toggle("is-done", !active);
     }
+
+    const rngNodes = $("rngNodeCount");
+    const valNodes = $("valNodeCount");
+    if (rngNodes && valNodes) {
+      const cfgCount = Number(STATE.config.node_count || STATE.nodes.length || 30);
+      if (document.activeElement !== rngNodes) {
+        rngNodes.value = String(cfgCount);
+        valNodes.textContent = String(cfgCount);
+      }
+      rngNodes.disabled = active;
+      const lbl = rngNodes.closest(".node-count-control");
+      if (lbl) lbl.classList.toggle("is-disabled", active);
+    }
   }
 
   function renderKpis() {
@@ -381,8 +400,9 @@
         const sel = STATE.selectedType === "node" && STATE.selectedId === n.id ? "is-selected" : "";
         const qSum = Object.values(n.queue_depths || {}).reduce((a, b) => a + Number(b || 0), 0);
         return `
-          <button class="node-tile st-${escapeHtml(n.status)} ${sel}" data-node-id="${escapeHtml(n.id)}" type="button">
+          <button class="node-tile st-${escapeHtml(n.status)} ${sel}" data-node-id="${escapeHtml(n.id)}" title="${escapeHtml(n.id)} — ${escapeHtml(n.label)}" type="button">
             <div><strong>${escapeHtml(n.id)}</strong> · ${Math.round((n.trust_score || 0) * 100)}%</div>
+            <div class="node-tile-sub">${escapeHtml(n.label)}</div>
             <div style="color:var(--text-tertiary)">${escapeHtml(n.status)}${qSum ? ` · Q:${qSum}` : ""}</div>
           </button>`;
       })
@@ -925,6 +945,8 @@
     const w = canvas.clientWidth || 800;
     const h = canvas.clientHeight || 400;
     STATE.pulsePhase = now * 0.003;
+    const bootRaw = REDUCED_MOTION ? 1 : Math.min(1, Math.max(0, (now - STATE.bootTime) / 450));
+    const bootAlpha = 1 - Math.pow(1 - bootRaw, 3);
 
     ctx.clearRect(0, 0, w, h);
 
@@ -958,6 +980,9 @@
 
     // Draw Time-Branching Cubic Bézier Curves
     const nodeById = new Map(STATE.nodes.map((n) => [n.id, n]));
+    const linkById = new Map(STATE.links.map((l) => [l.id, l]));
+    ctx.save();
+    ctx.globalAlpha = bootAlpha;
     for (const lk of STATE.links) {
       const c = STATE.linkCurves.get(lk.id);
       if (!c) continue;
@@ -993,15 +1018,14 @@
         ctx.shadowBlur = 12;
       } else if ((lk.loss_prob || 0) > 0.05) {
         const lp = Math.min(0.95, Number(lk.loss_prob || 0));
-        const alpha = Math.max(0.24, (isSelected ? 0.92 : 0.72) - lp * 0.85);
+        const alpha = Math.max(0.28, (isSelected ? 0.92 : 0.78) - lp * 0.65);
         const rCol = lp >= 0.25 ? 239 : 249;
         const gCol = lp >= 0.25 ? 68 : Math.round(158 - lp * 220);
         const bCol = lp >= 0.25 ? 68 : 22;
         ctx.strokeStyle = isSelected ? "#FCA5A5" : `rgba(${rCol}, ${gCol}, ${bCol}, ${alpha.toFixed(2)})`;
-        ctx.lineWidth = isSelected ? 2.8 : (isPrimary ? 2.3 : 1.5);
+        ctx.lineWidth = isSelected ? 2.8 : (isPrimary ? 2.3 : 1.55);
         ctx.shadowColor = `rgb(${rCol}, ${gCol}, ${bCol})`;
         ctx.shadowBlur = lp >= 0.25 ? 6 : 3;
-        if (lp >= 0.2) ctx.setLineDash([4, 3]);
       } else {
         ctx.strokeStyle = isSelected ? "#FDE68A" : `rgba(245, 158, 11, ${0.18 + 0.42 * minTrust})`;
         ctx.lineWidth = isSelected ? 2.6 : 1.45;
@@ -1031,11 +1055,13 @@
       }
     }
 
-    // Draw Animated Glowing Packet Orbs Along Exact Bézier Curves
+    // Draw Animated Glowing Packet Orbs Along Exact Bézier Curves (skip severed links)
     const alive = [];
     for (const orb of STATE.orbs) {
       const tRaw = (now - orb.start) / orb.duration;
       if (tRaw >= 1) continue;
+      const orbLink = linkById.get(orb.linkId);
+      if (!orbLink || !orbLink.is_up) continue;
       alive.push(orb);
       const curve = STATE.linkCurves.get(orb.linkId);
       if (!curve) continue;
@@ -1046,7 +1072,7 @@
         const dt = i * 0.032;
         const ts = orb.reverse ? Math.min(1, tHead + dt) : Math.max(0, tHead - dt);
         const pt = cubicPoint(curve, ts);
-        const alpha = (1 - i / (trailSteps + 1)) * 0.9;
+        const alpha = (1 - i / (trailSteps + 1)) * 0.9 * bootAlpha;
         ctx.save();
         ctx.globalAlpha = alpha;
         ctx.fillStyle = orb.color;
@@ -1116,7 +1142,7 @@
       ctx.fillText(n.id, p.x, p.y);
       ctx.restore();
 
-      // Endpoint / SRC / DST / VIA Micro Badges
+      // Endpoint / SRC / DST / VIA Micro Badges + Universe Subtitles
       let marker = "";
       if (n.id === src) marker = "SRC";
       else if (n.id === dst) marker = "DST";
@@ -1128,12 +1154,13 @@
         ctx.textAlign = "center";
         ctx.fillText(marker, p.x, p.y - baseRadius - 8);
         ctx.restore();
-      } else if (n.role === "endpoint") {
+      }
+      if (n.role === "endpoint" && !isHovered && !isSelected) {
         ctx.save();
-        ctx.fillStyle = "#9A9393";
-        ctx.font = '500 9px "JetBrains Mono", monospace';
+        ctx.fillStyle = marker ? "#9A9393" : "#9A9393";
+        ctx.font = '500 8.5px "JetBrains Mono", monospace';
         ctx.textAlign = "center";
-        ctx.fillText(n.label, p.x, p.y - baseRadius - 8);
+        ctx.fillText(n.label, p.x, marker ? p.y + baseRadius + 11 : p.y - baseRadius - 8);
         ctx.restore();
       }
 
@@ -1184,6 +1211,38 @@
       }
     }
 
+    // Floating Universe Label Pill on Hover / Selection (drawn on top, clamped to canvas)
+    for (const n of STATE.nodes) {
+      const isSelected = STATE.selectedType === "node" && STATE.selectedId === n.id;
+      const isHovered = STATE.hoveredNodeId === n.id;
+      if (!isHovered && !isSelected) continue;
+      const p = STATE.nodePixels.get(n.id);
+      if (!p) continue;
+      const baseRadius = n.role === "endpoint" ? (dense ? 12 : 15) : (dense ? 8.5 : 11);
+      const pillText = `${n.id} — ${n.label}`;
+      ctx.save();
+      ctx.font = '700 9.5px "JetBrains Mono", monospace';
+      const tw = ctx.measureText(pillText).width;
+      const pw = tw + 14;
+      const ph = 18;
+      let px = p.x - pw / 2;
+      let py = p.y - baseRadius - 26;
+      if (px < 6) px = 6;
+      if (px + pw > w - 6) px = w - pw - 6;
+      if (py < 30) py = p.y + baseRadius + 10;
+      ctx.fillStyle = "rgba(10, 8, 8, 0.94)";
+      ctx.strokeStyle = isSelected ? "#FDE68A" : "#22D3EE";
+      ctx.lineWidth = 1;
+      ctx.fillRect(px, py, pw, ph);
+      ctx.strokeRect(px, py, pw, ph);
+      ctx.fillStyle = isSelected ? "#FDE68A" : "#EDEBEB";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(pillText, px + pw / 2, py + ph / 2);
+      ctx.restore();
+    }
+
+    ctx.restore();
     requestAnimationFrame(drawMeshFrame);
   }
 
@@ -1334,6 +1393,62 @@
       }
     };
 
+    const rngNodeCount = $("rngNodeCount");
+    const valNodeCount = $("valNodeCount");
+    if (rngNodeCount && valNodeCount) {
+      rngNodeCount.oninput = () => {
+        valNodeCount.textContent = rngNodeCount.value;
+      };
+      rngNodeCount.onchange = async () => {
+        if (STATE.csvStatus && STATE.csvStatus.active) {
+          showToast("Node count is locked while CSV replay is active", true);
+          renderCsvStatus();
+          return;
+        }
+        const targetCount = Number(rngNodeCount.value || 30);
+        setPlaying(false);
+        try {
+          const snap = await api("/api/topology/node-count", {
+            method: "POST",
+            body: JSON.stringify({ node_count: targetCount }),
+          });
+          STATE.selectedType = null;
+          STATE.selectedId = null;
+          STATE.bootTime = performance.now();
+          applySnapshot(snap);
+          await loadHistory();
+          showToast(`Topology rebuilt: ${snap.nodes.length} nodes (${snap.links.length} links)`);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      };
+    }
+
+    const btnShuffle = $("btnShuffleLayout");
+    if (btnShuffle) {
+      btnShuffle.onclick = async () => {
+        if (STATE.csvStatus && STATE.csvStatus.active) {
+          showToast("Cannot shuffle layout while CSV replay is active", true);
+          return;
+        }
+        const targetCount = Number((rngNodeCount && rngNodeCount.value) || STATE.config.node_count || STATE.nodes.length || 30);
+        const layoutSeed = Math.floor(Math.random() * 1000000) + 1;
+        setPlaying(false);
+        try {
+          const snap = await api("/api/topology/node-count", {
+            method: "POST",
+            body: JSON.stringify({ node_count: targetCount, layout_seed: layoutSeed }),
+          });
+          STATE.bootTime = performance.now();
+          applySnapshot(snap);
+          await loadHistory();
+          showToast(`Layout shuffled (seed #${layoutSeed})`);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      };
+    }
+
     $("btnCrisisToggle").onclick = () => {
       const target = STATE.scenario === "baseline" ? "crisis_twist" : "baseline";
       applyScenario(target);
@@ -1349,51 +1464,6 @@
         const res = await api("/api/fault/replay", { method: "POST", body: JSON.stringify({}) });
         showToast(`Replay injected: ${res.packet.packet_id}`);
         if (!STATE.playing) await loadFullState();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    };
-
-    $("btnImportCsv").onclick = () => $("csvFileInput").click();
-    $("csvFileInput").onchange = async (e) => {
-      const file = e.target.files && e.target.files[0];
-      if (!file) return;
-      const mode = $("csvModeSelect").value || "replay";
-      const dynLinks = $("chkCsvDynLinks").checked ? "true" : "false";
-      const fd = new FormData();
-      fd.append("file", file);
-      fd.append("mode", mode);
-      fd.append("dynamic_links", dynLinks);
-      try {
-        const resp = await fetch("/api/sim/import-csv", { method: "POST", body: fd });
-        const data = await resp.json();
-        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-        if (mode === "replay") {
-          applySnapshot(data.snapshot);
-          await loadHistory();
-          setPlaying(true);
-          showToast(`CSV replay started: ${data.total_rows} rows (max T+${data.max_tick})`);
-        } else {
-          setPlaying(false);
-          applySnapshot(data.snapshot);
-          await loadHistory();
-          const m = (data.snapshot && data.snapshot.metrics) || {};
-          showToast(`Batch complete (${data.total_rows} rows) · PDR ${pct(m.overall_pdr)} · SOS ${pct(m.sos_pdr)}`);
-        }
-      } catch (err) {
-        showToast(err.message, true);
-      } finally {
-        $("csvFileInput").value = "";
-      }
-    };
-
-    $("btnStopCsv").onclick = async () => {
-      setPlaying(false);
-      try {
-        const st = await api("/api/sim/csv-stop", { method: "POST", body: JSON.stringify({}) });
-        STATE.csvStatus = st;
-        renderCsvStatus();
-        showToast("CSV simulation stopped");
       } catch (err) {
         showToast(err.message, true);
       }

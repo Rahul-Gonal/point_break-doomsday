@@ -4,7 +4,9 @@ import json
 from typing import Any
 
 from flask import Blueprint, Response, current_app, jsonify, render_template, request, stream_with_context
+from sqlalchemy.exc import SQLAlchemyError
 
+from .doom_replay import DEFAULT_PAYLOAD as DOOM_DEFAULT_PAYLOAD, DoomReplayRunner
 from .engine_bridge import MobiusBridge
 from .exts import db
 from .models import MetricsHistory
@@ -32,16 +34,22 @@ def api_state():
     dst = request.args.get("dst", "R_CORE")
     return jsonify(_bridge().snapshot(src=src, dst=dst))
 
-
 @index.route("/api/sim/step", methods=["POST"])
 def api_sim_step():
-    body = _json_body()
-    try:
-        ticks = int(body.get("ticks", 1))
-        return jsonify(_bridge().step(ticks=ticks))
-    except (ValueError, TypeError, KeyError) as exc:
-        return jsonify({"error": str(exc)}), 400
-
+  body = _json_body()
+  try:
+    ticks = int(body.get("ticks", 1))
+    return jsonify(_bridge().step(ticks=ticks))
+  except (ValueError, TypeError, KeyError) as exc:
+    return jsonify({"error": str(exc)}), 400
+  except SQLAlchemyError as exc:
+    db.session.rollback()
+    current_app.logger.exception("api_sim_step DB error: %s", exc)
+    return jsonify({"error": f"Database error: {exc}"}), 500
+  except Exception as exc:
+    db.session.rollback()
+    current_app.logger.exception("api_sim_step failed: %s", exc)
+    return jsonify({"error": str(exc)}), 500
 
 @index.route("/api/sim/reset", methods=["POST"])
 def api_sim_reset():
@@ -50,7 +58,31 @@ def api_sim_reset():
         scenario = str(body.get("scenario", "baseline"))
         seed_raw = body.get("seed")
         seed = int(seed_raw) if seed_raw not in (None, "") else None
-        return jsonify(_bridge().reset(scenario=scenario, seed=seed))
+        count_raw = body.get("node_count")
+        node_count = int(count_raw) if count_raw not in (None, "") else None
+        layout_raw = body.get("layout_seed")
+        layout_seed = int(layout_raw) if layout_raw not in (None, "") else None
+        return jsonify(
+            _bridge().reset(
+                scenario=scenario,
+                seed=seed,
+                node_count=node_count,
+                layout_seed=layout_seed,
+            )
+        )
+    except (ValueError, TypeError, KeyError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@index.route("/api/topology/node-count", methods=["POST"])
+def api_topology_node_count():
+    body = _json_body()
+    try:
+        count_raw = body.get("node_count")
+        node_count = int(count_raw) if count_raw not in (None, "") else None
+        layout_raw = body.get("layout_seed")
+        layout_seed = int(layout_raw) if layout_raw not in (None, "") else None
+        return jsonify(_bridge().set_node_count(node_count=node_count, layout_seed=layout_seed))
     except (ValueError, TypeError, KeyError) as exc:
         return jsonify({"error": str(exc)}), 400
 
@@ -357,3 +389,48 @@ def api_mincut():
     bridge = _bridge()
     snap = bridge.snapshot(src=src, dst=dst)
     return jsonify(snap["topology_health"])
+
+
+@index.route("/doom", methods=["GET"])
+def doom_page():
+    return render_template("doom.html")
+
+
+@index.route("/api/doom/replay", methods=["GET", "POST"])
+def api_doom_replay():
+    runner = DoomReplayRunner()
+    try:
+        if request.method == "GET":
+            return jsonify(runner.run(act="backbone_blackout", payload=DOOM_DEFAULT_PAYLOAD))
+
+        body = _json_body()
+        act = str(body.get("act", "backbone_blackout"))
+        payload = str(body.get("payload", DOOM_DEFAULT_PAYLOAD))
+        if len(payload) > 160:
+            return jsonify({"error": "payload must be <= 160 characters"}), 400
+
+        split_raw = body.get("split_mode")
+        split_mode = None if split_raw is None else bool(split_raw)
+        inject_tamper = bool(body.get("inject_tamper", True))
+        seed = int(body.get("seed", 42))
+        k = int(body.get("k", 3))
+        n = int(body.get("n", 5))
+        if not (1 <= k <= n <= 5):
+            return jsonify({"error": "require 1 <= k <= n <= 5"}), 400
+        restore_raw = body.get("restore_tick", 7)
+        restore_tick = max(3, min(15, int(restore_raw)))
+
+        return jsonify(
+            runner.run(
+                act=act,
+                payload=payload,
+                split_mode=split_mode,
+                inject_tamper=inject_tamper,
+                seed=seed,
+                k=k,
+                n=n,
+                restore_tick=restore_tick,
+            )
+        )
+    except (ValueError, TypeError, KeyError) as exc:
+        return jsonify({"error": str(exc)}), 400

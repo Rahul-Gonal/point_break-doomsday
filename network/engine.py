@@ -6,7 +6,7 @@ from collections import deque
 from dataclasses import fields
 from typing import Any, Callable
 
-from config import DEFAULT_LINKS, DEFAULT_NODES, SimConfig
+from config import SimConfig, build_topology, clamp_node_count
 from models import (
     EventLog,
     Link,
@@ -76,7 +76,12 @@ class MeshEngine:
         self.queues: dict[str, DTNQueue] = {}
         self._reassembly: dict[str, ReassemblyBuffer] = {}
 
-        for nd in DEFAULT_NODES:
+        topo_nodes, topo_links = build_topology(
+            node_count=self.config.node_count,
+            layout_seed=self.config.layout_seed,
+        )
+
+        for nd in topo_nodes:
             node = Node(
                 id=nd["id"],
                 label=nd["label"],
@@ -88,7 +93,7 @@ class MeshEngine:
             self.queues[node.id] = DTNQueue()
             self._reassembly[node.id] = ReassemblyBuffer()
 
-        for lk in DEFAULT_LINKS:
+        for lk in topo_links:
             link = Link(
                 id=lk["id"],
                 u=lk["u"],
@@ -723,10 +728,22 @@ class MeshEngine:
                 "metrics": self.get_metrics(),
             }
 
-    def reset(self, scenario: str = "baseline", seed: int | None = None) -> dict[str, Any]:
+    def reset(
+        self,
+        scenario: str = "baseline",
+        seed: int | None = None,
+        node_count: int | None = None,
+        layout_seed: int | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             eff_seed = int(seed) if seed is not None else self.config.seed
-            self.config = SimConfig(seed=eff_seed)
+            eff_count = clamp_node_count(node_count if node_count is not None else self.config.node_count)
+            eff_layout_seed = int(layout_seed) if layout_seed is not None else self.config.layout_seed
+            self.config = SimConfig(
+                seed=eff_seed,
+                node_count=eff_count,
+                layout_seed=eff_layout_seed,
+            )
             if isinstance(self.detector, RollingTrustDetector):
                 self.detector._config = self.config
             if isinstance(self.crypto, DefaultHmacCrypto):

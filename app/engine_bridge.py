@@ -18,7 +18,7 @@ from analytics import (
     SyntheticTrafficGenerator,
     register_all_scenarios,
 )
-from config import DEFAULT_LINKS, DEFAULT_NODES, SimConfig
+from config import SimConfig, clamp_node_count
 from models import NodeStatus, PacketStatus, Priority
 from network.engine import MeshEngine
 from security import HmacSecurityAdapter, ShamirGF256Codec
@@ -63,16 +63,19 @@ class ChaosState:
         return asdict(self)
 
 
-def _compute_static_shortest_paths() -> dict[tuple[str, str], tuple[list[str], int]]:
-    """Precompute static latency-only Dijkstra paths on DEFAULT_NODES / DEFAULT_LINKS."""
-    adj: dict[str, list[tuple[str, int]]] = {n["id"]: [] for n in DEFAULT_NODES}
-    for lk in DEFAULT_LINKS:
-        lat = max(1, int(lk.get("latency_ticks", 1)))
-        adj[lk["u"]].append((lk["v"], lat))
-        adj[lk["v"]].append((lk["u"], lat))
+def _compute_static_shortest_paths(
+    nodes: list[Any],
+    links: list[Any],
+) -> dict[tuple[str, str], tuple[list[str], int]]:
+    """Precompute static latency-only Dijkstra paths on the active topology."""
+    node_ids = [n.id for n in nodes]
+    adj: dict[str, list[tuple[str, int]]] = {nid: [] for nid in node_ids}
+    for lk in links:
+        lat = max(1, int(lk.latency_ticks))
+        adj[lk.u].append((lk.v, lat))
+        adj[lk.v].append((lk.u, lat))
 
     result: dict[tuple[str, str], tuple[list[str], int]] = {}
-    node_ids = [n["id"] for n in DEFAULT_NODES]
     for src in node_ids:
         dist: dict[str, int] = {src: 0}
         prev: dict[str, str | None] = {src: None}
@@ -124,7 +127,10 @@ class MobiusBridge:
         self._last_persisted_evt_idx: int = 0
         self._chaos = ChaosState()
         self._chaos_rng = random.Random(self.engine.config.seed + 777)
-        self._static_paths = _compute_static_shortest_paths()
+        self._static_paths = _compute_static_shortest_paths(
+            list(self.engine.topology.nodes.values()),
+            list(self.engine.topology.links.values()),
+        )
         self._naive_records: list[dict[str, Any]] = []
         self._mobius_messages: dict[str, dict[str, Any]] = {}
         self.csv_dynamic_links: bool = True
@@ -805,12 +811,29 @@ class MobiusBridge:
                 "csv_status": self._csv_status_locked(),
             }
 
-    def _reset_engine_core_locked(self, scenario: str = "baseline", seed: int | None = None) -> None:
+    def _reset_engine_core_locked(
+        self,
+        scenario: str = "baseline",
+        seed: int | None = None,
+        node_count: int | None = None,
+        layout_seed: int | None = None,
+    ) -> None:
         eff_seed = int(seed) if seed is not None else int(self.engine.config.seed)
+        eff_count = clamp_node_count(node_count if node_count is not None else self.engine.config.node_count)
+        eff_layout_seed = int(layout_seed) if layout_seed is not None else int(self.engine.config.layout_seed)
         self._crypto.reset(seed=eff_seed)
         self._shard_codec = ShamirGF256Codec(seed=eff_seed)
         self.engine.shard_codec = self._shard_codec
-        self.engine.reset(scenario="baseline", seed=eff_seed)
+        self.engine.reset(
+            scenario="baseline",
+            seed=eff_seed,
+            node_count=eff_count,
+            layout_seed=eff_layout_seed,
+        )
+        self._static_paths = _compute_static_shortest_paths(
+            list(self.engine.topology.nodes.values()),
+            list(self.engine.topology.links.values()),
+        )
         self._detector._config = self.engine.config
         self._detector.reset()
         self._traffic.reset(seed=eff_seed)
@@ -826,10 +849,38 @@ class MobiusBridge:
             self.engine.apply_scenario(scenario)
         self.init_run_record()
 
-    def reset(self, scenario: str = "baseline", seed: int | None = None) -> dict[str, Any]:
+    def reset(
+        self,
+        scenario: str = "baseline",
+        seed: int | None = None,
+        node_count: int | None = None,
+        layout_seed: int | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             self._csv_state = self._empty_csv_state()
-            self._reset_engine_core_locked(scenario=scenario, seed=seed)
+            self._reset_engine_core_locked(
+                scenario=scenario,
+                seed=seed,
+                node_count=node_count,
+                layout_seed=layout_seed,
+            )
+            self._notify()
+            return self._build_snapshot_locked()
+
+    def set_node_count(
+        self,
+        node_count: int | None = None,
+        layout_seed: int | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            eff_count = clamp_node_count(node_count if node_count is not None else self.engine.config.node_count)
+            eff_layout_seed = int(layout_seed) if layout_seed is not None else int(self.engine.config.layout_seed)
+            self._csv_state = self._empty_csv_state()
+            self._reset_engine_core_locked(
+                scenario="baseline",
+                node_count=eff_count,
+                layout_seed=eff_layout_seed,
+            )
             self._notify()
             return self._build_snapshot_locked()
 

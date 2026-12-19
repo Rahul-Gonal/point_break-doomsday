@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import csv
+import math
 import os
+import random
 from dataclasses import asdict, dataclass
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 try:
@@ -12,6 +17,85 @@ except ImportError:
     dotenv = None
 
 cwd = os.getcwd()
+
+MIN_NODE_COUNT = 9
+MAX_NODE_COUNT = 40
+DEFAULT_NODE_COUNT = 30
+CORE_NODE_IDS: tuple[str, ...] = ("R_A", "R_B", "R_C", "R_CORE", "N1", "N2", "N3", "N4", "N5")
+
+_MARVEL_NAMES_CSV = Path(__file__).resolve().parent / "app" / "static" / "assets" / "marvel_multiverse_names.csv"
+_FALLBACK_UNIVERSE_NAMES: tuple[str, ...] = (
+    "Earth-616",
+    "Earth-199999",
+    "Earth-1610",
+    "Earth-6160",
+    "Earth-838",
+    "Earth-828",
+    "Earth-10005",
+    "Earth-96283",
+    "Earth-120703",
+    "Earth-688",
+    "Earth-65",
+    "Earth-928",
+    "Earth-2149",
+    "Earth-89521",
+    "Earth-295",
+    "Earth-807128",
+    "Earth-811",
+    "Earth-982",
+    "Earth-90214",
+    "Earth-9997",
+    "Earth-10011",
+    "Earth-58163",
+    "Earth-1218",
+    "Earth-1127",
+    "Earth-92131",
+    "Earth-8096",
+    "Earth-26496",
+    "Earth-12041",
+    "Earth-1048",
+    "Earth-TRN130",
+    "Earth-TRN194",
+    "Sakaar",
+    "Xandar",
+    "Titan",
+    "Vormir",
+    "Knowhere",
+    "Asgard",
+    "Kamar-Taj",
+    "TVA",
+    "Wakanda Golden City",
+)
+
+
+@lru_cache(maxsize=1)
+def load_marvel_multiverse_names() -> tuple[str, ...]:
+    """Load Marvel multiverse names from CSV once, with a safe built-in fallback."""
+    names: list[str] = []
+    seen: set[str] = set()
+    try:
+        with _MARVEL_NAMES_CSV.open("r", encoding="utf-8-sig", newline="") as fh:
+            reader = csv.DictReader(fh)
+            for row in reader:
+                nm = str(row.get("name", "")).strip()
+                if nm and nm not in seen:
+                    seen.add(nm)
+                    names.append(nm)
+    except OSError:
+        names = []
+    if len(names) < MAX_NODE_COUNT:
+        for nm in _FALLBACK_UNIVERSE_NAMES:
+            if nm not in seen:
+                seen.add(nm)
+                names.append(nm)
+    return tuple(names)
+
+
+def clamp_node_count(value: int | str | None) -> int:
+    """Clamp dynamic mesh size to the CSV-safe range [9, 40]."""
+    if value is None or value == "":
+        return DEFAULT_NODE_COUNT
+    return max(MIN_NODE_COUNT, min(MAX_NODE_COUNT, int(value)))
 
 
 class Config:
@@ -48,6 +132,8 @@ class TestConfig(Config):
 @dataclass
 class SimConfig:
     seed: int = 42
+    node_count: int = DEFAULT_NODE_COUNT
+    layout_seed: int = 42
     default_ttl: int = 25
     max_queue_depth: int = 40
     drop_policy: str = "priority_oldest"  # "priority_oldest" | "drop_newest" | "sos_only"
@@ -195,3 +281,205 @@ DEFAULT_LINKS: list[dict[str, Any]] = [
     {"id": "N10-N19", "u": "N10", "v": "N19", "latency_ticks": 3, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
     {"id": "N12-N21", "u": "N12", "v": "N21", "latency_ticks": 3, "bandwidth_per_tick": 2, "loss_prob": 0.0, "is_up": True, "eavesdropped": False},
 ]
+
+
+def _assign_multiverse_labels(nodes: list[dict[str, Any]], label_seed: int = 42) -> None:
+    """Assign unique Marvel multiverse names deterministically without changing node IDs."""
+    all_names = list(load_marvel_multiverse_names())
+    pinned: dict[str, str] = {
+        "R_A": "Earth-616",
+        "R_CORE": "Earth-199999",
+    }
+    used: set[str] = set()
+    for nd in nodes:
+        if nd["id"] in pinned:
+            name = pinned[nd["id"]]
+            nd["label"] = name
+            used.add(name)
+
+    pool = [nm for nm in all_names if nm not in used]
+    # Deterministically shuffle the iconic head slice so famous Earths appear prominently
+    head_size = min(len(pool), max(MAX_NODE_COUNT + 4, 44))
+    head = pool[:head_size]
+    tail = pool[head_size:]
+    rng = random.Random(label_seed)
+    rng.shuffle(head)
+    ordered_pool = head + tail
+
+    # Canonical order keeps a node's universe name stable across slider changes & layout shuffles
+    canonical_ids = [nd["id"] for nd in DEFAULT_NODES] + [f"N{i}" for i in range(24, 34)]
+    label_map: dict[str, str] = {}
+    idx = 0
+    for cid in canonical_ids:
+        if cid in pinned:
+            label_map[cid] = pinned[cid]
+            continue
+        if idx < len(ordered_pool):
+            label_map[cid] = ordered_pool[idx]
+            idx += 1
+        else:
+            label_map[cid] = cid
+
+    for nd in nodes:
+        if nd["id"] not in pinned:
+            nd["label"] = label_map.get(nd["id"], nd["id"])
+
+
+def generate_organic_layout(nodes: list[dict[str, Any]], layout_seed: int = 42) -> None:
+    """Place nodes organically with left/right anchors and force-directed minimum-distance repulsion."""
+    rng = random.Random(layout_seed)
+    anchors: dict[str, tuple[float, float]] = {
+        "R_A": (7.0, 50.0),
+        "R_CORE": (93.0, 50.0),
+    }
+
+    flank_slots: dict[str, tuple[float, float]] = {
+        "R_B": (16.0, 20.0),
+        "R_D": (13.0, 36.0),
+        "R_E": (15.0, 76.0),
+        "R_C": (84.0, 78.0),
+        "R_F": (85.0, 24.0),
+    }
+
+    relays = [nd for nd in nodes if nd["id"] not in anchors and nd["role"] != "endpoint"]
+    rng.shuffle(relays)
+
+    # Spread relays across depth bands inside x in [24..76], y in [14..86]
+    num_bands = 3 if len(relays) <= 18 else (4 if len(relays) <= 28 else 5)
+    band_edges = [24.0 + i * (52.0 / num_bands) for i in range(num_bands + 1)]
+    band_buckets: list[list[dict[str, Any]]] = [[] for _ in range(num_bands)]
+    for i, nd in enumerate(relays):
+        band_buckets[i % num_bands].append(nd)
+
+    for b_idx, bucket in enumerate(band_buckets):
+        bx0 = band_edges[b_idx] + 1.5
+        bx1 = band_edges[b_idx + 1] - 1.5
+        count = max(1, len(bucket))
+        for r_idx, nd in enumerate(bucket):
+            base_y = 14.0 + ((r_idx + 0.5) / count) * 72.0
+            jitter_y = rng.uniform(-4.5, 4.5)
+            nd["x"] = rng.uniform(bx0, max(bx0, bx1))
+            nd["y"] = max(14.0, min(86.0, base_y + jitter_y))
+
+    for nd in nodes:
+        nid = nd["id"]
+        if nid in anchors:
+            nd["x"], nd["y"] = anchors[nid]
+        elif nd["role"] == "endpoint":
+            fx, fy = flank_slots.get(nid, (20.0 if rng.random() < 0.5 else 80.0, rng.uniform(16.0, 84.0)))
+            nd["x"] = max(10.0, min(90.0, fx + rng.uniform(-3.0, 3.0)))
+            nd["y"] = max(14.0, min(86.0, fy + rng.uniform(-4.0, 4.0)))
+
+    # Run 36 iterations of minimum-distance repulsion (target >= 11.0 units)
+    min_sep = 11.0 if len(nodes) <= 32 else 10.6
+    iterations = 36
+    for _ in range(iterations):
+        disp: dict[str, list[float]] = {nd["id"]: [0.0, 0.0] for nd in nodes}
+        for i in range(len(nodes)):
+            a = nodes[i]
+            ax, ay = float(a["x"]), float(a["y"])
+            for j in range(i + 1, len(nodes)):
+                b = nodes[j]
+                bx, by = float(b["x"]), float(b["y"])
+                dx = bx - ax
+                dy = by - ay
+                dist = math.hypot(dx, dy)
+                if dist < 1e-4:
+                    angle = rng.uniform(0.0, math.tau)
+                    dx, dy, dist = math.cos(angle) * 0.1, math.sin(angle) * 0.1, 0.1
+                if dist < min_sep:
+                    push = (min_sep - dist) * 0.52
+                    ux = dx / dist
+                    uy = dy / dist
+                    disp[a["id"]][0] -= ux * push
+                    disp[a["id"]][1] -= uy * push
+                    disp[b["id"]][0] += ux * push
+                    disp[b["id"]][1] += uy * push
+
+        for nd in nodes:
+            nid = nd["id"]
+            if nid in anchors:
+                nd["x"], nd["y"] = anchors[nid]
+                continue
+            nx = float(nd["x"]) + disp[nid][0]
+            ny = float(nd["y"]) + disp[nid][1]
+            # Keep endpoints on outer flanks while preserving breathing room
+            if nd["role"] == "endpoint":
+                if flank_slots.get(nid, (50.0, 50.0))[0] < 50.0:
+                    nx = max(10.0, min(22.0, nx))
+                else:
+                    nx = max(78.0, min(90.0, nx))
+                ny = max(14.0, min(86.0, ny))
+            else:
+                nx = max(23.0, min(77.0, nx))
+                ny = max(13.0, min(87.0, ny))
+            nd["x"] = nx
+            nd["y"] = ny
+
+    for nd in nodes:
+        nid = nd["id"]
+        if nid in anchors:
+            nd["x"], nd["y"] = anchors[nid]
+        else:
+            nd["x"] = round(max(8.0, min(92.0, float(nd["x"]))), 2)
+            nd["y"] = round(max(12.0, min(88.0, float(nd["y"]))), 2)
+
+
+def build_topology(
+    node_count: int = DEFAULT_NODE_COUNT,
+    layout_seed: int = 42,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build CSV-safe topology for node_count in [9, 40] with Marvel names and organic layout."""
+    count = clamp_node_count(node_count)
+    by_id = {nd["id"]: dict(nd) for nd in DEFAULT_NODES}
+
+    # Always include the 9 core nodes first
+    nodes: list[dict[str, Any]] = [dict(by_id[nid]) for nid in CORE_NODE_IDS]
+
+    # For 10..30, slice from the remaining existing 30-node pool (R_D..R_F, N6..N23)
+    core_set = set(CORE_NODE_IDS)
+    remaining_pool = [dict(nd) for nd in DEFAULT_NODES if nd["id"] not in core_set]
+    if count > len(nodes):
+        take = min(count - len(nodes), len(remaining_pool))
+        nodes.extend(remaining_pool[:take])
+
+    active_ids = {nd["id"] for nd in nodes}
+    links: list[dict[str, Any]] = [
+        dict(lk)
+        for lk in DEFAULT_LINKS
+        if lk["u"] in active_ids and lk["v"] in active_ids
+    ]
+
+    # For 31..40, generate additional relay nodes N24..N33 connected to 2-3 relays in N1..N23
+    extra_needed = count - len(nodes)
+    if extra_needed > 0:
+        relay_candidates = [f"N{i}" for i in range(1, 24) if f"N{i}" in active_ids]
+        ext_rng = random.Random(1337)
+        existing_pairs = {(lk["u"], lk["v"]) for lk in links} | {(lk["v"], lk["u"]) for lk in links}
+        for i in range(extra_needed):
+            new_id = f"N{24 + i}"
+            nodes.append({"id": new_id, "label": new_id, "role": "relay", "x": 50.0, "y": 50.0})
+            degree = 2 if (i % 2 == 0) else 3
+            degree = min(degree, len(relay_candidates))
+            peers = ext_rng.sample(relay_candidates, degree)
+            for peer in peers:
+                if (new_id, peer) in existing_pairs:
+                    continue
+                existing_pairs.add((new_id, peer))
+                existing_pairs.add((peer, new_id))
+                links.append(
+                    {
+                        "id": f"{new_id}-{peer}",
+                        "u": new_id,
+                        "v": peer,
+                        "latency_ticks": 2,
+                        "bandwidth_per_tick": 2,
+                        "loss_prob": 0.0,
+                        "is_up": True,
+                        "eavesdropped": False,
+                    }
+                )
+
+    _assign_multiverse_labels(nodes, label_seed=42)
+    generate_organic_layout(nodes, layout_seed=layout_seed)
+    return nodes, links
