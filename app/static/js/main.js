@@ -18,6 +18,7 @@
     groupExposure: {},
     separationWarnings: [],
     reconstructedMessages: [],
+    csvStatus: { active: false, executed_rows: 0, total_rows: 0, current_phase: "IDLE" },
     history: [],
     selectedType: null, // "node" | "link" | null
     selectedId: null,
@@ -153,6 +154,7 @@
     STATE.groupExposure = snap.group_exposure || {};
     STATE.separationWarnings = snap.separation_warnings || [];
     STATE.reconstructedMessages = snap.reconstructed_messages || [];
+    STATE.csvStatus = snap.csv_status || { active: false, executed_rows: 0, total_rows: 0, current_phase: "IDLE" };
 
     if (snap.recent_events && snap.recent_events.length) {
       appendEvents(snap.recent_events, false);
@@ -173,6 +175,14 @@
     if (delta.group_exposure) STATE.groupExposure = delta.group_exposure;
     if (delta.separation_warnings) STATE.separationWarnings = delta.separation_warnings;
     if (delta.reconstructed_messages) STATE.reconstructedMessages = delta.reconstructed_messages;
+    if (delta.csv_status) {
+      const wasActive = Boolean(STATE.csvStatus && STATE.csvStatus.active);
+      STATE.csvStatus = delta.csv_status;
+      if (wasActive && !delta.csv_status.active && STATE.playing) {
+        setPlaying(false);
+        showToast(`CSV replay finished (${delta.csv_status.executed_rows}/${delta.csv_status.total_rows} rows)`);
+      }
+    }
 
     if (delta.packet_updates && delta.packet_updates.length) {
       const byId = new Map(STATE.recentPackets.map((p) => [p.packet_id, p]));
@@ -291,6 +301,25 @@
     $("crisisToggleLabel").textContent = isCrisis
       ? `DOOM: ${STATE.scenario.toUpperCase()}`
       : "DOOM PROTOCOL: OFF";
+
+    renderCsvStatus();
+  }
+
+  function renderCsvStatus() {
+    const st = STATE.csvStatus || {};
+    const stopBtn = $("btnStopCsv");
+    const badge = $("csvPhaseBadge");
+    if (!stopBtn || !badge) return;
+
+    const active = Boolean(st.active);
+    const hasRows = Number(st.total_rows || 0) > 0;
+    stopBtn.classList.toggle("hidden", !active);
+    badge.classList.toggle("hidden", !active && !hasRows);
+    if (active || hasRows) {
+      const phase = String(st.current_phase || "IDLE").toUpperCase();
+      badge.textContent = `CSV: ${phase} ${st.executed_rows || 0}/${st.total_rows || 0}`;
+      badge.classList.toggle("is-done", !active);
+    }
   }
 
   function renderKpis() {
@@ -957,11 +986,22 @@
         ctx.shadowColor = "#A855F7";
         ctx.shadowBlur = 10;
         ctx.setLineDash([7, 5]);
-      } else if (isPrimary) {
+      } else if (isPrimary && (lk.loss_prob || 0) <= 0.05) {
         ctx.strokeStyle = isSelected ? "#FFFFFF" : `rgba(253, 230, 138, ${0.35 + 0.6 * minTrust})`;
         ctx.lineWidth = isSelected ? 4 : 2.9;
         ctx.shadowColor = "#FDE68A";
         ctx.shadowBlur = 12;
+      } else if ((lk.loss_prob || 0) > 0.05) {
+        const lp = Math.min(0.95, Number(lk.loss_prob || 0));
+        const alpha = Math.max(0.24, (isSelected ? 0.92 : 0.72) - lp * 0.85);
+        const rCol = lp >= 0.25 ? 239 : 249;
+        const gCol = lp >= 0.25 ? 68 : Math.round(158 - lp * 220);
+        const bCol = lp >= 0.25 ? 68 : 22;
+        ctx.strokeStyle = isSelected ? "#FCA5A5" : `rgba(${rCol}, ${gCol}, ${bCol}, ${alpha.toFixed(2)})`;
+        ctx.lineWidth = isSelected ? 2.8 : (isPrimary ? 2.3 : 1.5);
+        ctx.shadowColor = `rgb(${rCol}, ${gCol}, ${bCol})`;
+        ctx.shadowBlur = lp >= 0.25 ? 6 : 3;
+        if (lp >= 0.2) ctx.setLineDash([4, 3]);
       } else {
         ctx.strokeStyle = isSelected ? "#FDE68A" : `rgba(245, 158, 11, ${0.18 + 0.42 * minTrust})`;
         ctx.lineWidth = isSelected ? 2.6 : 1.45;
@@ -1025,13 +1065,14 @@
     // Draw Nodes, Trust Pills, Queue Halos & PRUNED Labels
     const { src, dst } = selectedPair();
     const via = $("selVia").value || "";
+    const dense = STATE.nodes.length >= 20;
     for (const n of STATE.nodes) {
       const p = STATE.nodePixels.get(n.id);
       if (!p) continue;
       const isSelected = STATE.selectedType === "node" && STATE.selectedId === n.id;
       const isHovered = STATE.hoveredNodeId === n.id;
       const qTotal = Object.values(n.queue_depths || {}).reduce((a, b) => a + Number(b || 0), 0);
-      const baseRadius = n.role === "endpoint" ? 15 : 11;
+      const baseRadius = n.role === "endpoint" ? (dense ? 12 : 15) : (dense ? 8.5 : 11);
 
       let ringColor = "#FDE68A";
       if (n.status === "OFFLINE") ringColor = "#635B5B";
@@ -1069,7 +1110,7 @@
       // Node ID & Role Tag
       ctx.save();
       ctx.fillStyle = "#EDEBEB";
-      ctx.font = '700 10px "JetBrains Mono", monospace';
+      ctx.font = dense && n.role === "relay" ? '700 8.5px "JetBrains Mono", monospace' : '700 10px "JetBrains Mono", monospace';
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(n.id, p.x, p.y);
@@ -1096,8 +1137,11 @@
         ctx.restore();
       }
 
-      // Floating Trust Pill / Pruned Tag for Relays
-      if (n.role === "relay" || n.status === "QUARANTINED" || n.trust_score < 0.99) {
+      // Floating Trust Pill / Pruned Tag for Relays (decluttered on >=20-node mesh)
+      const showTrustPill = dense
+        ? (isHovered || isSelected || n.status === "COMPROMISED" || n.status === "QUARANTINED" || n.trust_score < 0.9)
+        : (n.role === "relay" || n.status === "QUARANTINED" || n.trust_score < 0.99);
+      if (showTrustPill) {
         const tagText = n.status === "QUARANTINED"
           ? "--PRUNED--"
           : `T:${Math.round((n.trust_score || 0) * 100)}%`;
@@ -1144,10 +1188,12 @@
   }
 
   function hitTest(x, y) {
+    const dense = STATE.nodes.length >= 20;
     for (const n of STATE.nodes) {
       const p = STATE.nodePixels.get(n.id);
       if (!p) continue;
-      const r = (n.role === "endpoint" ? 15 : 11) + 7;
+      const baseR = n.role === "endpoint" ? (dense ? 12 : 15) : (dense ? 8.5 : 11);
+      const r = baseR + 7;
       if (Math.hypot(x - p.x, y - p.y) <= r) return { type: "node", id: n.id };
     }
     let bestLink = null;
@@ -1243,6 +1289,51 @@
       }
     };
 
+    $("btnImportCsv").onclick = () => $("csvFileInput").click();
+    $("csvFileInput").onchange = async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const mode = $("csvModeSelect").value || "replay";
+      const dynLinks = $("chkCsvDynLinks").checked ? "true" : "false";
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("mode", mode);
+      fd.append("dynamic_links", dynLinks);
+      try {
+        const resp = await fetch("/api/sim/import-csv", { method: "POST", body: fd });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        if (mode === "replay") {
+          applySnapshot(data.snapshot);
+          await loadHistory();
+          setPlaying(true);
+          showToast(`CSV replay started: ${data.total_rows} rows (max T+${data.max_tick})`);
+        } else {
+          setPlaying(false);
+          applySnapshot(data.snapshot);
+          await loadHistory();
+          const m = (data.snapshot && data.snapshot.metrics) || {};
+          showToast(`Batch complete (${data.total_rows} rows) · PDR ${pct(m.overall_pdr)} · SOS ${pct(m.sos_pdr)}`);
+        }
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        $("csvFileInput").value = "";
+      }
+    };
+
+    $("btnStopCsv").onclick = async () => {
+      setPlaying(false);
+      try {
+        const st = await api("/api/sim/csv-stop", { method: "POST", body: JSON.stringify({}) });
+        STATE.csvStatus = st;
+        renderCsvStatus();
+        showToast("CSV simulation stopped");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    };
+
     $("btnCrisisToggle").onclick = () => {
       const target = STATE.scenario === "baseline" ? "crisis_twist" : "baseline";
       applyScenario(target);
@@ -1258,6 +1349,51 @@
         const res = await api("/api/fault/replay", { method: "POST", body: JSON.stringify({}) });
         showToast(`Replay injected: ${res.packet.packet_id}`);
         if (!STATE.playing) await loadFullState();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    };
+
+    $("btnImportCsv").onclick = () => $("csvFileInput").click();
+    $("csvFileInput").onchange = async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const mode = $("csvModeSelect").value || "replay";
+      const dynLinks = $("chkCsvDynLinks").checked ? "true" : "false";
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("mode", mode);
+      fd.append("dynamic_links", dynLinks);
+      try {
+        const resp = await fetch("/api/sim/import-csv", { method: "POST", body: fd });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        if (mode === "replay") {
+          applySnapshot(data.snapshot);
+          await loadHistory();
+          setPlaying(true);
+          showToast(`CSV replay started: ${data.total_rows} rows (max T+${data.max_tick})`);
+        } else {
+          setPlaying(false);
+          applySnapshot(data.snapshot);
+          await loadHistory();
+          const m = (data.snapshot && data.snapshot.metrics) || {};
+          showToast(`Batch complete (${data.total_rows} rows) · PDR ${pct(m.overall_pdr)} · SOS ${pct(m.sos_pdr)}`);
+        }
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        $("csvFileInput").value = "";
+      }
+    };
+
+    $("btnStopCsv").onclick = async () => {
+      setPlaying(false);
+      try {
+        const st = await api("/api/sim/csv-stop", { method: "POST", body: JSON.stringify({}) });
+        STATE.csvStatus = st;
+        renderCsvStatus();
+        showToast("CSV simulation stopped");
       } catch (err) {
         showToast(err.message, true);
       }

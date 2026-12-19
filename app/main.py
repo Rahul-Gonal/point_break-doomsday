@@ -55,6 +55,51 @@ def api_sim_reset():
         return jsonify({"error": str(exc)}), 400
 
 
+@index.route("/api/sim/import-csv", methods=["POST"])
+def api_sim_import_csv():
+    try:
+        if "file" in request.files:
+            up = request.files["file"]
+            csv_text = up.read().decode("utf-8-sig")
+            filename = up.filename or "simulation.csv"
+            mode = str(request.form.get("mode", "replay"))
+            dyn_raw = str(request.form.get("dynamic_links", "true")).strip().lower()
+            dynamic_links = dyn_raw not in ("false", "0", "no", "off")
+        else:
+            body = _json_body()
+            csv_text = str(body.get("csv_text", ""))
+            if not csv_text.strip():
+                raise ValueError("Missing CSV file or csv_text payload")
+            filename = str(body.get("filename", "simulation.csv"))
+            mode = str(body.get("mode", "replay"))
+            dyn_val = body.get("dynamic_links", True)
+            if isinstance(dyn_val, str):
+                dynamic_links = dyn_val.strip().lower() not in ("false", "0", "no", "off")
+            else:
+                dynamic_links = bool(dyn_val)
+
+        return jsonify(
+            _bridge().import_csv(
+                csv_text=csv_text,
+                mode=mode,
+                dynamic_links=dynamic_links,
+                filename=filename,
+            )
+        )
+    except (ValueError, TypeError, KeyError, UnicodeDecodeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@index.route("/api/sim/csv-status", methods=["GET"])
+def api_sim_csv_status():
+    return jsonify(_bridge().get_csv_status())
+
+
+@index.route("/api/sim/csv-stop", methods=["POST"])
+def api_sim_csv_stop():
+    return jsonify(_bridge().stop_csv())
+
+
 @index.route("/api/message/send", methods=["POST"])
 def api_message_send():
     body = _json_body()

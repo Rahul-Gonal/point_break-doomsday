@@ -41,6 +41,18 @@
           <option value="crisis_twist">Doom Protocol Twist</option>
         </select>
         <button class="btn btn-ghost" id="btnReset" type="button">Reset</button>
+        <input type="file" id="csvFileInput" accept=".csv" class="hidden">
+        <select class="control-select mono" id="csvModeSelect" title="CSV simulation mode">
+          <option value="replay" selected>Replay 5m</option>
+          <option value="batch">Fast Batch</option>
+        </select>
+        <label class="csv-dyn-toggle mono" title="Dynamic per-tick link mutation during CSV run">
+          <input type="checkbox" id="chkCsvDynLinks" checked>
+          <span>Dyn Links</span>
+        </label>
+        <button class="btn btn-cyan" id="btnImportCsv" type="button">Import CSV</button>
+        <button class="btn btn-danger hidden" id="btnStopCsv" type="button">Stop CSV</button>
+        <span class="csv-phase-badge mono hidden" id="csvPhaseBadge">CSV: IDLE</span>
       </div>
 
       <div class="topbar-mode">

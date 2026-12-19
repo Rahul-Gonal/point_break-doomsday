@@ -62,7 +62,16 @@ class Router:
                 v = next_node.id
                 if v != dst and next_node.status in _BLOCKED_STATUSES:
                     continue
-                edge_cost = link.latency_ticks / max(next_node.trust_score, 0.1)
+                eff_loss = min(0.95, max(0.0, link.loss_prob * config.global_loss_multiplier))
+                reliability = max(1.0 - eff_loss, 0.05)
+                bw_factor = (
+                    1.0
+                    if link.bandwidth_per_tick >= 2
+                    else (1.35 if link.bandwidth_per_tick == 1 else 10.0)
+                )
+                edge_cost = (
+                    link.latency_ticks / (max(next_node.trust_score, 0.1) * reliability)
+                ) * bw_factor
                 if group_id is not None and v != dst and v in penalties:
                     edge_cost += config.shard_reuse_penalty
                 new_cost = cur_cost + edge_cost

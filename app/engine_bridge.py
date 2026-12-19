@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import csv
 import heapq
 import inspect
+import io
 import json
 import random
 import threading
@@ -125,7 +127,25 @@ class MobiusBridge:
         self._static_paths = _compute_static_shortest_paths()
         self._naive_records: list[dict[str, Any]] = []
         self._mobius_messages: dict[str, dict[str, Any]] = {}
+        self.csv_dynamic_links: bool = True
+        self._csv_rng = random.Random(cfg.seed + 31337)
+        self._csv_pinned_links: dict[str, int] = {}
+        self._csv_state: dict[str, Any] = self._empty_csv_state()
         self._register_extra_scenarios()
+
+    @staticmethod
+    def _empty_csv_state() -> dict[str, Any]:
+        return {
+            "active": False,
+            "mode": None,
+            "filename": None,
+            "executed_rows": 0,
+            "total_rows": 0,
+            "max_tick": 0,
+            "current_phase": "IDLE",
+            "dynamic_links": True,
+            "rows_by_tick": {},
+        }
 
     def _has_native_chaos(self) -> bool:
         return hasattr(self.engine.config, "chaos_enabled")
@@ -269,6 +289,7 @@ class MobiusBridge:
         packet_updates: list[dict[str, Any]],
         node_metrics: list[dict[str, Any]],
         metrics: dict[str, Any],
+        commit: bool = True,
     ) -> None:
         self._upsert_packets_locked(packet_updates)
         self._persist_new_events_locked()
@@ -321,7 +342,8 @@ class MobiusBridge:
             run.metrics_json = json.dumps(metrics)
             run.updated_at = datetime.now(timezone.utc)
 
-        db.session.commit()
+        if commit:
+            db.session.commit()
 
     def _commit_events_and_packets_locked(self, packets: list[dict[str, Any]] | None = None) -> None:
         if packets:
@@ -681,6 +703,19 @@ class MobiusBridge:
         metrics["advantage"] = analytics["advantage"]
         return metrics
 
+    def _csv_status_locked(self) -> dict[str, Any]:
+        return {
+            "active": bool(self._csv_state["active"]),
+            "mode": self._csv_state["mode"],
+            "filename": self._csv_state["filename"],
+            "executed_rows": int(self._csv_state["executed_rows"]),
+            "total_rows": int(self._csv_state["total_rows"]),
+            "current_tick": int(self.engine.tick),
+            "max_tick": int(self._csv_state["max_tick"]),
+            "current_phase": str(self._csv_state["current_phase"]),
+            "dynamic_links": bool(self._csv_state["dynamic_links"] and self.csv_dynamic_links),
+        }
+
     def _build_snapshot_locked(self, src: str = "R_A", dst: str = "R_CORE") -> dict[str, Any]:
         snap = self.engine.snapshot()
         snap["run_id"] = self.run_id
@@ -690,6 +725,7 @@ class MobiusBridge:
         snap["traffic_enabled"] = self._traffic_enabled
         snap["topology_health"] = self._topology_health_locked(src, dst)
         snap["last_event_id"] = self.engine.events[-1].id if self.engine.events else None
+        snap["csv_status"] = self._csv_status_locked()
         return snap
 
     def snapshot(self, src: str = "R_A", dst: str = "R_CORE") -> dict[str, Any]:
@@ -704,6 +740,10 @@ class MobiusBridge:
             node_metrics: list[dict[str, Any]] = []
 
             for _ in range(n_ticks):
+                if self._csv_state["active"]:
+                    for pkt_d in self._execute_csv_tick_locked(self.engine.tick):
+                        packet_updates_map[pkt_d["packet_id"]] = pkt_d
+                    self._run_csv_dynamic_links_locked()
                 if self._traffic_enabled:
                     for item in self._traffic.next_batch(self.engine.tick):
                         created = self.engine.send_message(
@@ -732,6 +772,12 @@ class MobiusBridge:
                 for p in delta["packet_updates"]:
                     packet_updates_map[p["packet_id"]] = p
                 node_metrics = delta["node_metrics"]
+                if (
+                    self._csv_state["active"]
+                    and self.engine.tick > int(self._csv_state["max_tick"]) + 8
+                ):
+                    self._csv_state["active"] = False
+                    self._csv_state["current_phase"] = "COMPLETE"
 
             all_events = [e.to_dict() for e in self.engine.events[start_evt_idx:]]
             metrics = self._augmented_metrics_locked()
@@ -756,29 +802,125 @@ class MobiusBridge:
                 "reconstructed_messages": [dict(r) for r in self.engine._reconstructed_messages],
                 "topology_health": self._topology_health_locked(),
                 "last_event_id": self.engine.events[-1].id if self.engine.events else None,
+                "csv_status": self._csv_status_locked(),
             }
+
+    def _reset_engine_core_locked(self, scenario: str = "baseline", seed: int | None = None) -> None:
+        eff_seed = int(seed) if seed is not None else int(self.engine.config.seed)
+        self._crypto.reset(seed=eff_seed)
+        self._shard_codec = ShamirGF256Codec(seed=eff_seed)
+        self.engine.shard_codec = self._shard_codec
+        self.engine.reset(scenario="baseline", seed=eff_seed)
+        self._detector._config = self.engine.config
+        self._detector.reset()
+        self._traffic.reset(seed=eff_seed)
+        self._traffic_enabled = False
+        self._analytics.reset()
+        self._chaos = ChaosState()
+        self._chaos_rng = random.Random(eff_seed + 777)
+        self._csv_rng = random.Random(eff_seed + 31337)
+        self._csv_pinned_links.clear()
+        self._naive_records.clear()
+        self._mobius_messages.clear()
+        if scenario != "baseline":
+            self.engine.apply_scenario(scenario)
+        self.init_run_record()
 
     def reset(self, scenario: str = "baseline", seed: int | None = None) -> dict[str, Any]:
         with self._lock:
-            eff_seed = int(seed) if seed is not None else int(self.engine.config.seed)
-            self._crypto.reset(seed=eff_seed)
-            self._shard_codec = ShamirGF256Codec(seed=eff_seed)
-            self.engine.shard_codec = self._shard_codec
-            self.engine.reset(scenario="baseline", seed=eff_seed)
-            self._detector._config = self.engine.config
-            self._detector.reset()
-            self._traffic.reset(seed=eff_seed)
-            self._traffic_enabled = False
-            self._analytics.reset()
-            self._chaos = ChaosState()
-            self._chaos_rng = random.Random(eff_seed + 777)
-            self._naive_records.clear()
-            self._mobius_messages.clear()
-            if scenario != "baseline":
-                self.engine.apply_scenario(scenario)
-            self.init_run_record()
+            self._csv_state = self._empty_csv_state()
+            self._reset_engine_core_locked(scenario=scenario, seed=seed)
             self._notify()
             return self._build_snapshot_locked()
+
+    def _send_message_locked(
+        self,
+        src: str,
+        dst: str,
+        priority: str = Priority.STATUS.value,
+        payload: str = "MOBIUS-PING",
+        split_mode: bool = False,
+        k: int | None = None,
+        n: int | None = None,
+        ttl: int | None = None,
+        via_node: str | None = None,
+        burst: int = 1,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        burst_count = max(1, min(int(burst), 20))
+        via = via_node if via_node and via_node not in ("", "none", src, dst) else None
+        note: str | None = None
+        all_created: list[dict[str, Any]] = []
+
+        for idx in range(burst_count):
+            msg_payload = f"{payload} #{idx + 1}" if burst_count > 1 else payload
+            if self._send_accepts_via_node():
+                created = self.engine.send_message(
+                    src=src,
+                    dst=dst,
+                    priority=priority,
+                    payload=msg_payload,
+                    split_mode=split_mode,
+                    k=k,
+                    n=n,
+                    ttl=ttl,
+                    via_node=via,  # type: ignore[call-arg]
+                )
+            else:
+                created = self.engine.send_message(
+                    src=src,
+                    dst=dst,
+                    priority=priority,
+                    payload=msg_payload,
+                    split_mode=split_mode,
+                    k=k,
+                    n=n,
+                    ttl=ttl,
+                )
+                if via is not None:
+                    if via not in self.engine.topology.nodes:
+                        raise KeyError(f"Unknown via_node: {via}")
+                    p1 = self.engine.router.compute_path(
+                        self.engine.topology, self.engine.config, src, via
+                    )
+                    p2 = self.engine.router.compute_path(
+                        self.engine.topology, self.engine.config, via, dst
+                    )
+                    if p1 is not None and p2 is not None:
+                        stitched = p1[:-1] + p2
+                        if len(stitched) == len(set(stitched)):
+                            for pkt_d in created:
+                                self.engine._planned_paths[pkt_d["packet_id"]] = list(stitched)
+                            note = f"Waypoint forced via {via}: {' -> '.join(stitched)}"
+                            if split_mode and created and created[0].get("group_id"):
+                                gid = created[0]["group_id"]
+                                for pkt_d in created:
+                                    self.engine.router.record_shard_route(
+                                        gid,
+                                        int(pkt_d["shard_index"] or 0),
+                                        src,
+                                        dst,
+                                        stitched,
+                                    )
+                                self.engine._record_separation_if_needed(
+                                    gid, int(k or self.engine.config.default_k)
+                                )
+                        else:
+                            note = f"Waypoint {via} would create a cycle; routed directly."
+                    else:
+                        note = f"No reachable path via {via}; routed directly."
+
+            all_created.extend(created)
+            if created:
+                self._record_naive_message_locked(
+                    msg_id=created[0]["msg_id"],
+                    src=src,
+                    dst=dst,
+                    priority=priority,
+                    packet_ids=[p["packet_id"] for p in created],
+                    group_id=created[0].get("group_id"),
+                )
+
+        return all_created, note
 
     def send_message(
         self,
@@ -794,80 +936,18 @@ class MobiusBridge:
         burst: int = 1,
     ) -> dict[str, Any]:
         with self._lock:
-            burst_count = max(1, min(int(burst), 20))
-            via = via_node if via_node and via_node not in ("", "none", src, dst) else None
-            note: str | None = None
-            all_created: list[dict[str, Any]] = []
-
-            for idx in range(burst_count):
-                msg_payload = f"{payload} #{idx + 1}" if burst_count > 1 else payload
-                if self._send_accepts_via_node():
-                    created = self.engine.send_message(
-                        src=src,
-                        dst=dst,
-                        priority=priority,
-                        payload=msg_payload,
-                        split_mode=split_mode,
-                        k=k,
-                        n=n,
-                        ttl=ttl,
-                        via_node=via,  # type: ignore[call-arg]
-                    )
-                else:
-                    created = self.engine.send_message(
-                        src=src,
-                        dst=dst,
-                        priority=priority,
-                        payload=msg_payload,
-                        split_mode=split_mode,
-                        k=k,
-                        n=n,
-                        ttl=ttl,
-                    )
-                    if via is not None:
-                        if via not in self.engine.topology.nodes:
-                            raise KeyError(f"Unknown via_node: {via}")
-                        p1 = self.engine.router.compute_path(
-                            self.engine.topology, self.engine.config, src, via
-                        )
-                        p2 = self.engine.router.compute_path(
-                            self.engine.topology, self.engine.config, via, dst
-                        )
-                        if p1 is not None and p2 is not None:
-                            stitched = p1[:-1] + p2
-                            if len(stitched) == len(set(stitched)):
-                                for pkt_d in created:
-                                    self.engine._planned_paths[pkt_d["packet_id"]] = list(stitched)
-                                note = f"Waypoint forced via {via}: {' -> '.join(stitched)}"
-                                if split_mode and created and created[0].get("group_id"):
-                                    gid = created[0]["group_id"]
-                                    for pkt_d in created:
-                                        self.engine.router.record_shard_route(
-                                            gid,
-                                            int(pkt_d["shard_index"] or 0),
-                                            src,
-                                            dst,
-                                            stitched,
-                                        )
-                                    self.engine._record_separation_if_needed(
-                                        gid, int(k or self.engine.config.default_k)
-                                    )
-                            else:
-                                note = f"Waypoint {via} would create a cycle; routed directly."
-                        else:
-                            note = f"No reachable path via {via}; routed directly."
-
-                all_created.extend(created)
-                if created:
-                    self._record_naive_message_locked(
-                        msg_id=created[0]["msg_id"],
-                        src=src,
-                        dst=dst,
-                        priority=priority,
-                        packet_ids=[p["packet_id"] for p in created],
-                        group_id=created[0].get("group_id"),
-                    )
-
+            all_created, note = self._send_message_locked(
+                src=src,
+                dst=dst,
+                priority=priority,
+                payload=payload,
+                split_mode=split_mode,
+                k=k,
+                n=n,
+                ttl=ttl,
+                via_node=via_node,
+                burst=burst,
+            )
             self._commit_events_and_packets_locked(all_created)
             self._notify()
 
@@ -1082,3 +1162,335 @@ class MobiusBridge:
     def get_state_version(self) -> tuple[int, int]:
         with self._lock:
             return self.run_id, self.version
+
+    # ------------------------------------------------------------------
+    # Dynamic Per-Tick Link Mutation & CSV Simulation Engine
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _csv_bool(val: Any, default: bool | None = None) -> bool | None:
+        if val is None:
+            return default
+        s = str(val).strip().lower()
+        if s == "":
+            return default
+        if s in ("true", "1", "yes", "y", "on"):
+            return True
+        if s in ("false", "0", "no", "n", "off"):
+            return False
+        return default
+
+    @staticmethod
+    def _csv_int(val: Any, default: int | None = None) -> int | None:
+        if val is None or str(val).strip() == "":
+            return default
+        return int(float(str(val).strip()))
+
+    @staticmethod
+    def _csv_float(val: Any, default: float | None = None) -> float | None:
+        if val is None or str(val).strip() == "":
+            return default
+        return float(str(val).strip())
+
+    @staticmethod
+    def _csv_json(val: Any) -> dict[str, Any]:
+        if val is None or str(val).strip() == "":
+            return {}
+        parsed = json.loads(str(val).strip())
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _run_csv_dynamic_links_locked(self) -> None:
+        if not (self.csv_dynamic_links and self._csv_state.get("dynamic_links")):
+            return
+        link_ids = sorted(self.engine.topology.links.keys())
+        if not link_ids:
+            return
+        frac = self._csv_rng.uniform(0.15, 0.25)
+        count = max(1, round(len(link_ids) * frac))
+        chosen = self._csv_rng.sample(link_ids, min(count, len(link_ids)))
+        tick = self.engine.tick
+
+        for lid in chosen:
+            link = self.engine.topology.links[lid]
+            old_up = link.is_up
+            old_loss = link.loss_prob
+            old_lat = link.latency_ticks
+            old_bw = link.bandwidth_per_tick
+
+            if link.loss_prob > 0.25 and self._csv_rng.random() < 0.22:
+                link.loss_prob = 0.0
+            else:
+                delta = self._csv_rng.uniform(-0.08, 0.10)
+                link.loss_prob = round(min(0.45, max(0.0, link.loss_prob + delta)), 2)
+
+            link.latency_ticks = max(1, min(4, link.latency_ticks + self._csv_rng.choice([-1, 0, 1])))
+            link.bandwidth_per_tick = max(1, min(4, link.bandwidth_per_tick + self._csv_rng.choice([-1, 0, 1])))
+
+            pinned_tick = self._csv_pinned_links.get(lid, -999)
+            if tick - pinned_tick > 3 and self._csv_rng.random() < 0.03:
+                link.is_up = not old_up
+                if old_up and not link.is_up:
+                    self.engine._link_down_since[lid] = tick
+                elif not old_up and link.is_up and lid in self.engine._link_down_since:
+                    self.engine._recovery_durations.append(
+                        tick - self.engine._link_down_since.pop(lid)
+                    )
+
+            if (
+                link.is_up != old_up
+                or abs(link.loss_prob - old_loss) >= 0.05
+                or link.latency_ticks != old_lat
+                or link.bandwidth_per_tick != old_bw
+            ):
+                self.engine._emit(
+                    "LINK_CHANGED",
+                    lid,
+                    {"csv_dynamic": True, **link.to_dict()},
+                )
+
+    def _apply_chaos_dict_locked(self, params: dict[str, Any]) -> None:
+        valid = {
+            "chaos_enabled",
+            "relay_fail_prob",
+            "relay_recover_prob",
+            "link_flap_prob",
+            "spontaneous_tamper_prob",
+            "chaos_protect_endpoints",
+        }
+        updates: dict[str, Any] = {}
+        for k, v in params.items():
+            if k not in valid:
+                continue
+            if k in ("chaos_enabled", "chaos_protect_endpoints"):
+                updates[k] = bool(v)
+            else:
+                updates[k] = max(0.0, min(1.0, float(v)))
+        if not updates:
+            return
+        if self._has_native_chaos():
+            self.engine.update_config(**updates)
+        else:
+            for k, v in updates.items():
+                setattr(self._chaos, k, v)
+            self.engine._emit("CONFIG_UPDATED", "chaos", updates)
+
+    def _execute_csv_row_locked(self, row: dict[str, str]) -> list[dict[str, Any]]:
+        action = str(row.get("action", "")).strip().upper()
+        phase = str(row.get("phase", "")).strip()
+        if phase:
+            self._csv_state["current_phase"] = phase
+        params = self._csv_json(row.get("params_json"))
+        created_pkts: list[dict[str, Any]] = []
+
+        if action == "RESET":
+            scen = str(params.get("scenario") or row.get("target_id") or "baseline").strip() or "baseline"
+            seed = self._csv_int(params.get("seed"))
+            self._reset_engine_core_locked(scenario=scen, seed=seed)
+        elif action == "SEND":
+            src = str(row.get("src") or "R_A").strip() or "R_A"
+            dst = str(row.get("dst") or "R_CORE").strip() or "R_CORE"
+            via = str(row.get("via_node") or "").strip() or None
+            priority = str(row.get("priority") or Priority.STATUS.value).strip() or Priority.STATUS.value
+            payload = str(row.get("payload") or "MOBIUS-SIGNAL")
+            split_mode = bool(self._csv_bool(row.get("split_mode"), False))
+            k = self._csv_int(row.get("k"))
+            n = self._csv_int(row.get("n"))
+            ttl = self._csv_int(row.get("ttl"))
+            burst = self._csv_int(row.get("burst"), 1) or 1
+            created_pkts, _ = self._send_message_locked(
+                src=src,
+                dst=dst,
+                priority=priority,
+                payload=payload,
+                split_mode=split_mode,
+                k=k,
+                n=n,
+                ttl=ttl,
+                via_node=via,
+                burst=burst,
+            )
+        elif action == "LINK_FAULT":
+            lid = str(row.get("target_id") or "").strip()
+            if lid and lid in self.engine.topology.links:
+                is_up = self._csv_bool(row.get("is_up"))
+                eavesdropped = self._csv_bool(row.get("eavesdropped"))
+                loss_prob = self._csv_float(row.get("loss_prob"))
+                bw = self._csv_int(row.get("bandwidth"))
+                lat = self._csv_int(params.get("latency_ticks"))
+                self.engine.toggle_link(
+                    link_id=lid,
+                    is_up=is_up,
+                    eavesdropped=eavesdropped,
+                    loss_prob=loss_prob,
+                    bandwidth_per_tick=bw,
+                    latency_ticks=lat,
+                )
+                if is_up is not None:
+                    self._csv_pinned_links[lid] = self.engine.tick
+        elif action == "NODE_FAULT":
+            nid = str(row.get("target_id") or "").strip()
+            if nid and nid in self.engine.topology.nodes:
+                status = str(row.get("status") or NodeStatus.OFFLINE.value).strip()
+                tamper_rate = self._csv_float(row.get("tamper_rate"))
+                drop_rate = self._csv_float(row.get("drop_rate"))
+                self.engine.set_node_status(
+                    node_id=nid,
+                    status=status,
+                    tamper_rate=tamper_rate,
+                    drop_rate=drop_rate,
+                )
+        elif action == "TAMPER_ONCE":
+            nid = str(row.get("target_id") or row.get("via_node") or "").strip()
+            if nid and nid in self.engine.topology.nodes:
+                self.engine.arm_one_shot_tamper(nid)
+                self.engine._emit("NODE_STATUS_CHANGED", nid, {"armed_one_shot_tamper": True})
+        elif action == "REPLAY":
+            pkt_id = str(row.get("target_id") or "").strip() or None
+            via = str(row.get("via_node") or "").strip() or None
+            if pkt_id is not None and pkt_id not in self.engine.packets:
+                pkt_id = None
+            if self.engine.packets:
+                pkt = self.engine.inject_replay_packet(packet_id=pkt_id, via_node=via)
+                created_pkts.append(pkt)
+        elif action == "CHAOS":
+            chaos_params = dict(params)
+            if "chaos_enabled" not in chaos_params and row.get("is_up") not in (None, ""):
+                chaos_params["chaos_enabled"] = bool(self._csv_bool(row.get("is_up"), True))
+            if "link_flap_prob" not in chaos_params and row.get("loss_prob") not in (None, ""):
+                chaos_params["link_flap_prob"] = self._csv_float(row.get("loss_prob"), 0.0)
+            self._apply_chaos_dict_locked(chaos_params)
+        elif action == "CONFIG":
+            cfg_updates = dict(params)
+            if row.get("ttl") not in (None, "") and "default_ttl" not in cfg_updates:
+                cfg_updates["default_ttl"] = self._csv_int(row.get("ttl"))
+            if row.get("bandwidth") not in (None, "") and "bandwidth_scaling" not in cfg_updates:
+                cfg_updates["bandwidth_scaling"] = self._csv_float(row.get("bandwidth"))
+            if cfg_updates:
+                valid_cfg = {f.name for f in self.engine.config.__dataclass_fields__.values()}
+                native = {k: v for k, v in cfg_updates.items() if k in valid_cfg}
+                if native:
+                    self.engine.update_config(**native)
+        elif action == "SCENARIO":
+            scen_name = str(params.get("name") or row.get("target_id") or "").strip()
+            if scen_name:
+                if scen_name == "baseline":
+                    self._reset_engine_core_locked(scenario="baseline")
+                else:
+                    self.engine.apply_scenario(scen_name)
+        else:
+            raise ValueError(f"Unsupported CSV action: {action}")
+
+        self._csv_state["executed_rows"] += 1
+        return created_pkts
+
+    def _execute_csv_tick_locked(self, tick: int) -> list[dict[str, Any]]:
+        rows = self._csv_state["rows_by_tick"].pop(tick, [])
+        created: list[dict[str, Any]] = []
+        for row in rows:
+            created.extend(self._execute_csv_row_locked(row))
+        return created
+
+    def import_csv(
+        self,
+        csv_text: str,
+        mode: str = "replay",
+        dynamic_links: bool = True,
+        filename: str = "simulation.csv",
+    ) -> dict[str, Any]:
+        with self._lock:
+            mode_clean = str(mode or "replay").strip().lower()
+            if mode_clean not in ("replay", "batch"):
+                raise ValueError(f"Invalid CSV mode: {mode}")
+
+            reader = csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff")))
+            if not reader.fieldnames or "tick" not in reader.fieldnames or "action" not in reader.fieldnames:
+                raise ValueError("CSV must contain header columns including 'tick' and 'action'")
+
+            rows_by_tick: dict[int, list[dict[str, str]]] = {}
+            total_rows = 0
+            max_tick = 0
+            for raw in reader:
+                if not any(str(v or "").strip() for v in raw.values()):
+                    continue
+                t = int(float(str(raw["tick"]).strip()))
+                rows_by_tick.setdefault(t, []).append(raw)
+                total_rows += 1
+                if t > max_tick:
+                    max_tick = t
+
+            if total_rows == 0:
+                raise ValueError("CSV contains no executable rows")
+
+            self.csv_dynamic_links = bool(dynamic_links)
+            self._reset_engine_core_locked(scenario="baseline")
+            self._csv_state = {
+                "active": True,
+                "mode": mode_clean,
+                "filename": str(filename or "simulation.csv"),
+                "executed_rows": 0,
+                "total_rows": total_rows,
+                "max_tick": max_tick,
+                "current_phase": "INIT",
+                "dynamic_links": bool(dynamic_links),
+                "rows_by_tick": rows_by_tick,
+            }
+
+            tick0_pkts = self._execute_csv_tick_locked(0)
+
+            if mode_clean == "batch":
+                target_end = max_tick + 5
+                pending_pkts = list(tick0_pkts)
+                while self.engine.tick <= target_end:
+                    step_pkts = pending_pkts + self._execute_csv_tick_locked(self.engine.tick)
+                    pending_pkts = []
+                    self._run_csv_dynamic_links_locked()
+                    self._run_wrapper_chaos_locked()
+                    delta = self.engine.step(1)
+                    self._update_naive_records_locked()
+
+                    pkt_map: dict[str, dict[str, Any]] = {
+                        p["packet_id"]: p for p in step_pkts
+                    }
+                    for p in delta["packet_updates"]:
+                        pkt_map[p["packet_id"]] = p
+
+                    should_commit = (
+                        self.engine.tick % 25 == 0 or self.engine.tick > target_end
+                    )
+                    self._persist_tick_locked(
+                        list(pkt_map.values()),
+                        delta["node_metrics"],
+                        self._augmented_metrics_locked(),
+                        commit=should_commit,
+                    )
+
+                self._csv_state["active"] = False
+                self._csv_state["current_phase"] = "COMPLETE"
+                self._notify()
+            else:
+                self._commit_events_and_packets_locked(tick0_pkts)
+                self._notify()
+
+            snap = self._build_snapshot_locked()
+            return {
+                "ok": True,
+                "mode": mode_clean,
+                "total_rows": total_rows,
+                "max_tick": max_tick,
+                "current_phase": self._csv_state["current_phase"],
+                "snapshot": snap,
+                "csv_status": self._csv_status_locked(),
+            }
+
+    def get_csv_status(self) -> dict[str, Any]:
+        with self._lock:
+            return self._csv_status_locked()
+
+    def stop_csv(self) -> dict[str, Any]:
+        with self._lock:
+            self.csv_dynamic_links = False
+            self._csv_state["active"] = False
+            self._csv_state["dynamic_links"] = False
+            self._csv_state["rows_by_tick"] = {}
+            self._csv_state["current_phase"] = "STOPPED"
+            self._notify()
+            return self._csv_status_locked()
