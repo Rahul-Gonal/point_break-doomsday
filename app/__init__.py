@@ -25,12 +25,15 @@ def _enable_sqlite_wal(app: Flask) -> None:
         @event.listens_for(db.engine, "connect")
         def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
             cursor = dbapi_connection.cursor()
-            cursor.execute("PRAGMA journal_mode=WAL;")
+            cursor.execute("PRAGMA busy_timeout=15000;")
             cursor.execute("PRAGMA synchronous=NORMAL;")
             cursor.execute("PRAGMA foreign_keys=ON;")
-            cursor.execute("PRAGMA busy_timeout=5000;")
             cursor.close()
 
+        # Set WAL mode once at startup instead of on every pooled connection
+        with db.engine.begin() as conn:
+            conn.exec_driver_sql("PRAGMA busy_timeout=15000;")
+            conn.exec_driver_sql("PRAGMA journal_mode=WAL;")
 
 def register_blueprints(app: Flask) -> None:
     app.register_blueprint(index)

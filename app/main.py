@@ -300,14 +300,26 @@ def api_stream():
 @index.route("/api/metrics/history", methods=["GET"])
 def api_metrics_history():
     bridge = _bridge()
-    run_id = int(request.args.get("run_id", bridge.run_id))
-    limit = max(1, min(int(request.args.get("limit", 120)), 500))
-    rows = (
-        MetricsHistory.query.filter_by(run_id=run_id)
-        .order_by(MetricsHistory.id.desc())
-        .limit(limit)
-        .all()
-    )
+    try:
+        run_id = int(request.args.get("run_id", bridge.run_id))
+        limit = max(1, min(int(request.args.get("limit", 120)), 500))
+    except (ValueError, TypeError):
+        run_id = bridge.run_id
+        limit = 120
+
+    try:
+        with bridge._lock:
+            rows = (
+                MetricsHistory.query.filter_by(run_id=run_id)
+                .order_by(MetricsHistory.id.desc())
+                .limit(limit)
+                .all()
+            )
+    except SQLAlchemyError as exc:
+        db.session.rollback()
+        current_app.logger.exception("metrics_history query failed: %s", exc)
+        return jsonify({"run_id": run_id, "history": [], "warning": str(exc)}), 200
+
     rows.reverse()
     return jsonify(
         {
@@ -331,7 +343,6 @@ def api_metrics_history():
             ],
         }
     )
-
 
 @index.route("/api/audit", methods=["GET"])
 def api_audit():
