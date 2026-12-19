@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MÖBIUS — Wakanda Protocol Temporal DTN</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles/main.css') }}">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Command Bar -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <span class="live-dot" id="liveDot" title="Engine live"></span>
+        <span class="wordmark">MÖBIUS</span>
+        <span class="tag-pill">WAKANDA PROTOCOL</span>
+        <span class="meta-chip mono" id="tickBadge">T+000</span>
+        <span class="meta-chip mono" id="runBadge">RUN #1</span>
+        <span class="codec-pill mono" id="codecBadge">CODEC: STUB</span>
+      </div>
+
+      <div class="topbar-clock">
+        <button class="btn btn-ghost" id="btnPlayPause" type="button">▶ Play</button>
+        <button class="btn btn-ghost" id="btnStep1" type="button">+1</button>
+        <button class="btn btn-ghost" id="btnStep5" type="button">+5</button>
+        <select class="control-select mono" id="speedSelect" title="Simulation tick interval">
+          <option value="1400">0.5×</option>
+          <option value="850" selected>1×</option>
+          <option value="420">2×</option>
+        </select>
+        <select class="control-select mono" id="scenarioSelect" title="Apply scenario preset">
+          <option value="baseline">Baseline</option>
+          <option value="link_partition">Link Partition</option>
+          <option value="rogue_relay">Rogue Relay (N3)</option>
+          <option value="spy_and_cut">Spy & Cut</option>
+          <option value="jamming_squeeze">Jamming Squeeze</option>
+          <option value="dos_flood">DoS Flood</option>
+          <option value="chaos_storm">Chaos Storm</option>
+          <option value="crisis_twist">Doom Protocol Twist</option>
+        </select>
+        <button class="btn btn-ghost" id="btnReset" type="button">Reset</button>
+      </div>
+
+      <div class="topbar-mode">
+        <button class="mode-toggle" id="btnCrisisToggle" type="button" data-mode="baseline">
+          <span class="mode-toggle-dot"></span>
+          <span id="crisisToggleLabel">DOOM PROTOCOL: OFF</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- KPI Telemetry Strip -->
+    <section class="kpi-strip" aria-label="Live metrics">
+      <div class="kpi-card">
+        <div class="kpi-label">MÖBIUS PDR</div>
+        <div class="kpi-value-row">
+          <span class="kpi-value mono glow-gold-text" id="kpiMobiusPdr">0.0%</span>
+          <span class="kpi-delta mono" id="kpiPdrDelta">Δ 0.0%</span>
+        </div>
+        <div class="kpi-sub mono" id="kpiPktCounts">0 / 0 pkt</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-label">SOS SURVIVAL</div>
+        <div class="kpi-value-row">
+          <span class="kpi-value mono glow-cyan-text" id="kpiSosPdr">0.0%</span>
+          <span class="kpi-delta mono" id="kpiSosDelta">Δ 0.0%</span>
+        </div>
+        <div class="kpi-sub mono" id="kpiReconstructed">0 vaults rebuilt</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-label">NAIVE DIJKSTRA</div>
+        <div class="kpi-value-row">
+          <span class="kpi-value mono" id="kpiNaivePdr">0.0%</span>
+          <span class="kpi-badge badge-crimson mono" id="kpiNaiveExposed">0 EXPOSED</span>
+        </div>
+        <div class="kpi-sub mono" id="kpiNaiveSos">SOS: 0.0%</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-label">MIN-CUT LANES</div>
+        <div class="kpi-value-row">
+          <span class="kpi-value mono" id="kpiMinCut">5</span>
+          <span class="kpi-badge badge-gold mono" id="kpiMinCutStatus">SAFE</span>
+        </div>
+        <div class="kpi-sub mono" id="kpiMinCutPair">R_A → R_CORE (k=3)</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-label">SECURITY BLOCKS</div>
+        <div class="kpi-value-row">
+          <span class="kpi-value mono" id="kpiTampers">0</span>
+          <span class="kpi-badge badge-violet mono" id="kpiReplays">0 REPLAY</span>
+        </div>
+        <div class="kpi-sub mono" id="kpiQuarantined">0 pruned relays</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-label">LATENCY / QUEUE</div>
+        <div class="kpi-value-row">
+          <span class="kpi-value mono" id="kpiLatency">0.0t</span>
+          <span class="kpi-badge badge-amber mono" id="kpiQueued">0 DTN Q</span>
+        </div>
+        <div class="kpi-sub mono" id="kpiMttr">MTTR: 0.0t</div>
+      </div>
+    </section>
+
+    <!-- Main Split Workspace -->
+    <main class="workspace">
+      <!-- Time-Branching Graph Stage -->
+      <section class="stage-panel hero-vignette" aria-label="Time-branching network graph">
+        <!-- Quick Dispatch Bar -->
+        <div class="dispatch-bar">
+          <div class="field-inline">
+            <label for="selSrc">SRC</label>
+            <select id="selSrc" class="control-select mono"></select>
+          </div>
+          <div class="field-inline">
+            <label for="selVia">VIA</label>
+            <select id="selVia" class="control-select mono">
+              <option value="">Auto</option>
+            </select>
+          </div>
+          <div class="field-inline">
+            <label for="selDst">DST</label>
+            <select id="selDst" class="control-select mono"></select>
+          </div>
+          <div class="field-inline">
+            <label for="selPriority">PRI</label>
+            <select id="selPriority" class="control-select mono">
+              <option value="CRITICAL_SOS">CRITICAL_SOS</option>
+              <option value="STATUS" selected>STATUS</option>
+              <option value="TELEMETRY">TELEMETRY</option>
+            </select>
+          </div>
+          <input id="inpPayload" class="control-input mono" type="text" value="WAKANDA-BEACON" maxlength="64" aria-label="Message payload">
+          <label class="split-toggle mono" title="Split into k-of-n Shamir shards">
+            <input id="chkSplit" type="checkbox">
+            <span>SPLIT</span>
+          </label>
+          <div class="kn-group mono">
+            <input id="inpK" class="control-input num-mini" type="number" min="1" max="5" value="3" title="Threshold k">
+            <span>/</span>
+            <input id="inpN" class="control-input num-mini" type="number" min="1" max="7" value="5" title="Total shards n">
+          </div>
+          <button class="btn btn-primary" id="btnFireOne" type="button">Send 1</button>
+          <button class="btn btn-cyan" id="btnFireBurst" type="button">Burst ×5</button>
+          <button class="btn btn-ghost" id="btnReplayLast" type="button" title="Inject duplicate nonce replay">Replay</button>
+        </div>
+
+        <!-- Degraded Separation Warning Banner -->
+        <div class="warning-banner hidden" id="separationBanner"></div>
+
+        <!-- Toast Feedback -->
+        <div class="toast-banner hidden" id="toastBanner"></div>
+
+        <!-- Full-Bleed Canvas 2D Time-Branching Graph -->
+        <div class="canvas-wrap" id="canvasWrap">
+          <canvas id="meshCanvas"></canvas>
+        </div>
+
+        <!-- Click Mode Bar & Legend -->
+        <div class="stage-footer">
+          <div class="click-modes" role="group" aria-label="Canvas click action">
+            <span class="mode-label">CLICK:</span>
+            <button class="chip active" data-click-mode="inspect" type="button">Inspect</button>
+            <button class="chip" data-click-mode="src" type="button">Set SRC</button>
+            <button class="chip" data-click-mode="dst" type="button">Set DST</button>
+            <button class="chip" data-click-mode="via" type="button">Set VIA</button>
+            <button class="chip" data-click-mode="kill" type="button">Kill/Up</button>
+            <button class="chip" data-click-mode="compromise" type="button">Rogue</button>
+            <button class="chip" data-click-mode="tamper" type="button">1-Shot Flip</button>
+          </div>
+          <div class="branch-legend mono">
+            <span><i class="lg-dot lg-gold"></i>Primary</span>
+            <span><i class="lg-dot lg-amber"></i>Alt / DTN Q</span>
+            <span><i class="lg-dot lg-cyan"></i>SOS Shard</span>
+            <span><i class="lg-dot lg-violet"></i>Tapped</span>
+            <span><i class="lg-dot lg-red"></i>Pruned <0.35</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Tactical Inspector Panel -->
+      <aside class="inspector-panel">
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn active" data-tab="controls" role="tab" type="button">Node / Link</button>
+          <button class="tab-btn" data-tab="vault" role="tab" type="button">Vault & Hex</button>
+          <button class="tab-btn" data-tab="chaos" role="tab" type="button">Chaos & Bench</button>
+        </div>
+
+        <!-- TAB 1: Node / Link Controls -->
+        <div class="tab-pane active" id="tab-controls">
+          <div class="panel-section">
+            <div class="section-heading">QUICK NODE MATRIX</div>
+            <div class="node-matrix" id="nodeMatrix"></div>
+          </div>
+
+          <div class="panel-section" id="selectionDetailBox">
+            <div class="section-heading">SELECTION INSPECTOR</div>
+            <div class="empty-hint">Click any node or curved branch on the canvas to inspect or inject faults.</div>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-heading">ACTIVE LINKS</div>
+            <div class="link-list mono" id="linkList"></div>
+          </div>
+        </div>
+
+        <!-- TAB 2: Vault / Eavesdropper / Packet Inspector -->
+        <div class="tab-pane" id="tab-vault">
+          <div class="panel-section">
+            <div class="section-heading">RECONSTRUCTED SOS VAULT</div>
+            <div id="vaultList" class="stack-list"></div>
+          </div>
+          <div class="panel-section">
+            <div class="section-heading">EAVESDROPPER SHARD CAPTURES</div>
+            <div id="eavesdropList" class="stack-list"></div>
+          </div>
+          <div class="panel-section">
+            <div class="section-heading">RECENT PACKETS</div>
+            <div id="packetList" class="stack-list mono"></div>
+          </div>
+        </div>
+
+        <!-- TAB 3: Chaos Engine & Naive Benchmark -->
+        <div class="tab-pane" id="tab-chaos">
+          <div class="panel-section">
+            <div class="section-heading">
+              <span>REALTIME CHAOS ENGINE</span>
+              <label class="switch-inline">
+                <input type="checkbox" id="chkChaosEnabled">
+                <span class="mono" id="chaosStateLabel">OFF</span>
+              </label>
+            </div>
+
+            <div class="slider-row">
+              <div class="slider-meta mono"><span>Relay Fail Prob / tick</span><span id="valRelayFail">0%</span></div>
+              <input id="rngRelayFail" type="range" min="0" max="25" step="1" value="0">
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta mono"><span>Relay Recovery Prob / tick</span><span id="valRelayRecover">15%</span></div>
+              <input id="rngRelayRecover" type="range" min="0" max="50" step="1" value="15">
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta mono"><span>Link Flap Prob / tick</span><span id="valLinkFlap">0%</span></div>
+              <input id="rngLinkFlap" type="range" min="0" max="25" step="1" value="0">
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta mono"><span>Spontaneous Bit-Flip Prob</span><span id="valBitFlip">0%</span></div>
+              <input id="rngBitFlip" type="range" min="0" max="25" step="1" value="0">
+            </div>
+            <label class="check-row mono">
+              <input type="checkbox" id="chkProtectEndpoints" checked>
+              <span>Protect endpoints from random drops</span>
+            </label>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-heading">MÖBIUS VS. NAIVE STATIC DIJKSTRA</div>
+            <div id="benchmarkBars" class="bench-bars mono"></div>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-heading">PDR TELEMETRY SPARKLINE</div>
+            <canvas id="sparkPdrCanvas" class="spark-canvas"></canvas>
+            <div class="spark-legend mono">
+              <span><i class="lg-dot lg-gold"></i>Möbius PDR</span>
+              <span><i class="lg-dot lg-cyan"></i>SOS PDR</span>
+              <span><i class="lg-dot lg-red"></i>Naive Dijkstra</span>
+            </div>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-heading">QUEUE & BLOCKS SPARKLINE</div>
+            <canvas id="sparkSecCanvas" class="spark-canvas"></canvas>
+            <div class="spark-legend mono">
+              <span><i class="lg-dot lg-amber"></i>Queued</span>
+              <span><i class="lg-dot lg-violet"></i>Tampers</span>
+              <span><i class="lg-dot lg-red"></i>Quarantined</span>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Bottom Collapsible Direct Streaming Log Console -->
+    <footer class="log-dock" id="logDock">
+      <div class="log-header">
+        <div class="log-title">
+          <span class="stream-dot" id="streamDot"></span>
+          <span class="mono">LIVE TELEMETRY STREAM</span>
+          <span class="mono stream-status" id="streamStatus">CONNECTING</span>
+        </div>
+        <div class="log-filters mono">
+          <button class="filter-pill active" data-cat="ALL" type="button">ALL</button>
+          <button class="filter-pill" data-cat="ROUTE" type="button">ROUTE</button>
+          <button class="filter-pill" data-cat="CRYPTO" type="button">CRYPTO</button>
+          <button class="filter-pill" data-cat="SHARD" type="button">SHARD</button>
+          <button class="filter-pill" data-cat="PRUNE" type="button">PRUNE</button>
+          <button class="filter-pill" data-cat="CHAOS" type="button">CHAOS</button>
+        </div>
+        <div class="log-actions">
+          <button class="btn btn-mini" id="btnAutoScroll" type="button">Scroll: ON</button>
+          <button class="btn btn-mini" id="btnClearLog" type="button">Clear</button>
+          <button class="btn btn-mini" id="btnToggleLog" type="button">Collapse</button>
+        </div>
+      </div>
+      <div class="log-body mono" id="logBody"></div>
+    </footer>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+</body>
+</html>

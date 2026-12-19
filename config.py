@@ -15,8 +15,9 @@ cwd = os.getcwd()
 
 
 class Config:
-    SECRET_KEY = os.getenv("SECRET_KEY")
+    SECRET_KEY = os.getenv("SECRET_KEY", "mobius-hackathon-local-secret")
     SQLALCHEMY_DATABASE_URI = f"sqlite:///{cwd}/db.sqlite"
+    SQLALCHEMY_TRACK_MODIFICATIONS = False
     MAIL_SERVER = "smtp.gmail.com"
     MAIL_PORT = 587
     MAIL_USE_TLS = True
@@ -38,7 +39,7 @@ class ProductionConfig(Config):
 
 
 class TestConfig(Config):
-    FLASK_SQLALCHEMY_URI = "sqlite://"
+    SQLALCHEMY_DATABASE_URI = "sqlite://"
     DEBUG = False
     FLASK_ENV = "testing"
     ENV = "testing"

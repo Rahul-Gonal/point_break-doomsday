@@ -1,9 +1,279 @@
-from flask import Blueprint
-from flask_login import login_required
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from flask import Blueprint, Response, current_app, jsonify, render_template, request, stream_with_context
+
+from .engine_bridge import MobiusBridge
+from .models import MetricsHistory
 
 index = Blueprint("index", __name__)
 
+
+def _bridge() -> MobiusBridge:
+    return current_app.extensions["mobius_bridge"]
+
+
+def _json_body() -> dict[str, Any]:
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
 @index.route("/", methods=["GET"])
-@login_required
 def index_page():
-    return ""
+    return render_template("index.html")
+
+
+@index.route("/api/state", methods=["GET"])
+def api_state():
+    src = request.args.get("src", "R_A")
+    dst = request.args.get("dst", "R_CORE")
+    return jsonify(_bridge().snapshot(src=src, dst=dst))
+
+
+@index.route("/api/sim/step", methods=["POST"])
+def api_sim_step():
+    body = _json_body()
+    try:
+        ticks = int(body.get("ticks", 1))
+        return jsonify(_bridge().step(ticks=ticks))
+    except (ValueError, TypeError, KeyError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@index.route("/api/sim/reset", methods=["POST"])
+def api_sim_reset():
+    body = _json_body()
+    try:
+        scenario = str(body.get("scenario", "baseline"))
+        seed_raw = body.get("seed")
+        seed = int(seed_raw) if seed_raw not in (None, "") else None
+        return jsonify(_bridge().reset(scenario=scenario, seed=seed))
+    except (ValueError, TypeError, KeyError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@index.route("/api/message/send", methods=["POST"])
+def api_message_send():
+    body = _json_body()
+    try:
+        res = _bridge().send_message(
+            src=str(body.get("src", "R_A")),
+            dst=str(body.get("dst", "R_CORE")),
+            priority=str(body.get("priority", "STATUS")),
+            payload=str(body.get("payload", "MOBIUS-SIGNAL")),
+            split_mode=bool(body.get("split_mode", False)),
+            k=int(body["k"]) if body.get("k") not in (None, "") else None,
+            n=int(body["n"]) if body.get("n") not in (None, "") else None,
+            ttl=int(body["ttl"]) if body.get("ttl") not in (None, "") else None,
+            via_node=str(body["via_node"]) if body.get("via_node") else None,
+            burst=int(body.get("burst", 1)),
+        )
+        return jsonify(res)
+    except (ValueError, TypeError, KeyError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@index.route("/api/fault/link", methods=["POST"])
+def api_fault_link():
+    body = _json_body()
+    try:
+        link_id = str(body["link_id"])
+        res = _bridge().toggle_link(
+            link_id=link_id,
+            is_up=body.get("is_up"),
+            eavesdropped=body.get("eavesdropped"),
+            loss_prob=float(body["loss_prob"]) if body.get("loss_prob") not in (None, "") else None,
+            bandwidth_per_tick=int(body["bandwidth_per_tick"]) if body.get("bandwidth_per_tick") not in (None, "") else None,
+            latency_ticks=int(body["latency_ticks"]) if body.get("latency_ticks") not in (None, "") else None,
+        )
+        return jsonify(res)
+    except (ValueError, TypeError, KeyError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@index.route("/api/fault/node", methods=["POST"])
+def api_fault_node():
+    body = _json_body()
+    try:
+        res = _bridge().set_node_status(
+            node_id=str(body["node_id"]),
+            status=str(body["status"]),
+            tamper_rate=float(body["tamper_rate"]) if body.get("tamper_rate") not in (None, "") else None,
+            drop_rate=float(body["drop_rate"]) if body.get("drop_rate") not in (None, "") else None,
+        )
+        return jsonify(res)
+    except (ValueError, TypeError, KeyError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@index.route("/api/fault/tamper-once", methods=["POST"])
+def api_fault_tamper_once():
+    body = _json_body()
+    try:
+        return jsonify(_bridge().arm_one_shot_tamper(str(body["node_id"])))
+    except (ValueError, TypeError, KeyError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@index.route("/api/fault/replay", methods=["POST"])
+def api_fault_replay():
+    body = _json_body()
+    try:
+        pkt_id = str(body["packet_id"]) if body.get("packet_id") else None
+        via_node = str(body["via_node"]) if body.get("via_node") else None
+        return jsonify(_bridge().inject_replay(packet_id=pkt_id, via_node=via_node))
+    except (ValueError, TypeError, KeyError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@index.route("/api/config/chaos", methods=["POST"])
+def api_config_chaos():
+    body = _json_body()
+    try:
+        return jsonify(_bridge().update_chaos(**body))
+    except (ValueError, TypeError, KeyError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@index.route("/api/config/update", methods=["POST"])
+def api_config_update():
+    body = _json_body()
+    try:
+        return jsonify(_bridge().update_config(**body))
+    except (ValueError, TypeError, KeyError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@index.route("/api/scenario/apply", methods=["POST"])
+def api_scenario_apply():
+    body = _json_body()
+    try:
+        name = str(body["name"])
+        return jsonify(_bridge().apply_scenario(name))
+    except (ValueError, TypeError, KeyError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@index.route("/api/events", methods=["GET"])
+def api_events():
+    after_id = request.args.get("after_id") or None
+    limit = int(request.args.get("limit", 200))
+    category = request.args.get("category") or None
+    events = _bridge().get_events_since(after_id=after_id, limit=limit, category=category)
+    return jsonify(
+        {
+            "run_id": _bridge().run_id,
+            "events": events,
+            "last_event_id": events[-1]["id"] if events else after_id,
+        }
+    )
+
+
+@index.route("/api/stream", methods=["GET"])
+def api_stream():
+    bridge = _bridge()
+    initial_after = request.headers.get("Last-Event-ID") or request.args.get("after_id") or None
+
+    def generate():
+        last_evt_id = initial_after
+        known_run_id, known_version = bridge.get_state_version()
+        idle_cycles = 0
+
+        # Send initial backlog cursor batch
+        init_events = bridge.get_events_since(after_id=last_evt_id, limit=120)
+        if init_events:
+            last_evt_id = init_events[-1]["id"]
+            payload = json.dumps({"run_id": known_run_id, "events": init_events})
+            yield f"id: {last_evt_id}\nevent: events\ndata: {payload}\n\n"
+
+        while True:
+            new_version = bridge.wait_for_version(known_version, timeout=0.6)
+            cur_run_id, cur_version = bridge.get_state_version()
+
+            if cur_run_id != known_run_id:
+                known_run_id = cur_run_id
+                known_version = cur_version
+                last_evt_id = None
+                reset_payload = json.dumps({"run_id": cur_run_id})
+                yield f"event: reset\ndata: {reset_payload}\n\n"
+                idle_cycles = 0
+                continue
+
+            if new_version != known_version:
+                known_version = cur_version
+                events = bridge.get_events_since(after_id=last_evt_id, limit=200)
+                if events:
+                    last_evt_id = events[-1]["id"]
+                    payload = json.dumps({"run_id": cur_run_id, "events": events})
+                    yield f"id: {last_evt_id}\nevent: events\ndata: {payload}\n\n"
+                else:
+                    yield f"event: sync\ndata: {json.dumps({'run_id': cur_run_id, 'version': cur_version})}\n\n"
+                idle_cycles = 0
+            else:
+                idle_cycles += 1
+                if idle_cycles >= 15:
+                    yield ": keepalive\n\n"
+                    idle_cycles = 0
+
+    return Response(
+        stream_with_context(generate()),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@index.route("/api/metrics/history", methods=["GET"])
+def api_metrics_history():
+    bridge = _bridge()
+    run_id = int(request.args.get("run_id", bridge.run_id))
+    limit = max(1, min(int(request.args.get("limit", 120)), 500))
+    rows = (
+        MetricsHistory.query.filter_by(run_id=run_id)
+        .order_by(MetricsHistory.id.desc())
+        .limit(limit)
+        .all()
+    )
+    rows.reverse()
+    return jsonify(
+        {
+            "run_id": run_id,
+            "history": [
+                {
+                    "tick": r.tick,
+                    "overall_pdr": r.overall_pdr,
+                    "sos_pdr": r.sos_pdr,
+                    "avg_latency": r.avg_latency,
+                    "mttr_ticks": r.mttr_ticks,
+                    "naive_pdr": r.naive_pdr,
+                    "naive_sos_pdr": r.naive_sos_pdr,
+                    "tampers_blocked": r.tampers_blocked,
+                    "replays_blocked": r.replays_blocked,
+                    "quarantined_count": r.quarantined_count,
+                    "messages_reconstructed": r.messages_reconstructed,
+                    "packets_queued": r.packets_queued,
+                }
+                for r in rows
+            ],
+        }
+    )
+
+
+@index.route("/api/audit", methods=["GET"])
+def api_audit():
+    group_id = request.args.get("group_id") or None
+    return jsonify(_bridge().get_audit(group_id=group_id))
+
+
+@index.route("/api/topology/mincut", methods=["GET"])
+def api_mincut():
+    src = request.args.get("src", "R_A")
+    dst = request.args.get("dst", "R_CORE")
+    bridge = _bridge()
+    snap = bridge.snapshot(src=src, dst=dst)
+    return jsonify(snap["topology_health"])
